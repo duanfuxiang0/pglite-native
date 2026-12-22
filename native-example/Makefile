@@ -8,7 +8,7 @@ PGLITE_DIST_DIR ?= $(PGLITE_ROOT)/dist
 PGLITE_DIST_ABS := $(abspath $(PGLITE_DIST_DIR))
 PGLITE_LIBDIR := $(PGLITE_DIST_ABS)/lib
 PGLITE_SO := $(PGLITE_LIBDIR)/pglite.so
-PGLITE_BUILD_SCRIPT ?= $(PGLITE_ROOT_ABS)/build-libpglite.sh
+PGLITE_BUILD_SCRIPT ?= $(PGLITE_ROOT_ABS)/build.sh
 
 CFLAGS += -DPGLITE_NATIVE_DIST_DEFAULT=\"$(PGLITE_DIST_ABS)\"
 CFLAGS += -I$(PGLITE_ROOT_ABS)/pglite/includes $(INCLUDES)
@@ -16,9 +16,9 @@ LDFLAGS ?=
 LDFLAGS += -L$(PGLITE_LIBDIR) -ldl -rdynamic -Wl,-rpath,$(PGLITE_LIBDIR)
 
 .RECIPEPREFIX = >
-TEST_BINS = test_sql_minimal test_pglite_capi perf_test
+TEST_BINS = test_sql_minimal test_pglite_capi perf_test perf_simple
 
-.PHONY: all clean test_minimal help
+.PHONY: all clean test_minimal bench help
 
 all: $(TEST_BINS)
 
@@ -31,11 +31,17 @@ test_pglite_capi: test_pglite_capi.c $(PGLITE_SO)
 perf_test: perf_test.c $(PGLITE_SO)
 >$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS) $(PGLITE_SO) -lxslt -lxml2 -lz -lm
 
+perf_simple: perf_simple.c ../native-tests/test_util.o $(PGLITE_SO)
+>$(CC) $(CFLAGS) -I../native-tests -o $@ $< ../native-tests/test_util.o $(LDFLAGS) $(PGLITE_SO) -lxslt -lxml2 -lz -lm
+
 $(PGLITE_SO):
 >@cd $(PGLITE_ROOT_ABS) && $(PGLITE_BUILD_SCRIPT)
 
 test_minimal: test_sql_minimal
 >@./test_sql_minimal
+
+bench: perf_simple
+>@PGLITE_NATIVE_DIST="$(PGLITE_DIST_ABS)" ./perf_simple
 
 clean:
 >@rm -f $(TEST_BINS)

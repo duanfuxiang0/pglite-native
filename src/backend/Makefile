@@ -87,6 +87,14 @@ PGCORE = $(top_builddir)/src/common/libpgcommon_srv.a $(top_builddir)/src/port/l
 PGMAIN = main/main.o tcop/postgres.o
 PGLITE_WASM_DIR = pglite-wasm
 PGLITE_NATIVE_DIR = pglite-native
+# Require every symbol of libpglite.so to be resolved at link time.  The
+# ELF linker option is not available on macOS, where undefined symbols are
+# resolved by the host bundle instead.
+PGLITE_SO_LDFLAGS = -Wl,-z,defs -Wl,-soname,libpglite.so \
+	-Wl,--version-script=$(top_builddir)/pglite-native/pglite.map
+ifeq ($(PORTNAME), darwin)
+PGLITE_SO_LDFLAGS =
+endif
 # Use native stub for libpglite.so builds, WASM version for emscripten builds
 ifeq ($(PGLITE_BUILD_MODE),so)
 PGLITE_MAIN = $(PGLITE_NATIVE_DIR)/pg_main.c
@@ -121,6 +129,7 @@ else
 # but we skip the exported-functions metadata generation
 pglite: postgres-pglite
 endif
+
 	$(CC) $(CFLAGS) $(LDFLAGS) -I$(top_builddir)/src/include -I$(top_builddir)/src/ -I$(top_builddir)/src/interfaces/libpq -o pglite.o -c $(top_builddir)/$(PGLITE_MAIN) -Wno-incompatible-pointer-types-discards-qualifiers
 	$(CC) \
 	$(PGLITE_CFLAGS) \
@@ -130,8 +139,9 @@ endif
     -L/install/libs/lib -L$(top_builddir) -L$(top_builddir)/src/interfaces/libpq/ -L. \
     pglite.o \
 	-Ldict_snowball \
-	-lxslt -lxml2 -lz \
-    $(LIBPGCORE) 
+    $(LIBPGCORE) \
+	-lxslt -lxml2 -lz -lm \
+    $(PGLITE_SO_LDFLAGS) 
 endif
 
 ifeq ($(PORTNAME), cygwin)
@@ -314,7 +324,8 @@ else
 # libpglite 原生构建：pglite 目标会生成 pglite.so，这里安装到 libdir
 install-pglite: pglite
 	$(MKDIR_P) '$(DESTDIR)$(libdir)'
-	$(INSTALL_PROGRAM) pglite.so '$(DESTDIR)$(libdir)/pglite.so'
+	$(INSTALL_PROGRAM) pglite.so '$(DESTDIR)$(libdir)/libpglite.so'
+	ln -sf libpglite.so '$(DESTDIR)$(libdir)/pglite.so'
 endif
 endif
 

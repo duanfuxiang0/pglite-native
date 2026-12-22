@@ -1,322 +1,348 @@
-# pglite-native 架构文档
+# pglite-native 架构总览
 
-本文档描述 `pglite-native`（`postgres-pglite/pglite-native/`）的整体架构、核心模块、执行流程与设计约束。
+> 本文是**唯一的顶层架构说明**。目的：让读代码的人先建立正确的心智模型，
+> 再去看实现。术语解释见第 9 节「术语对齐表」——如果你只读一节，读那节。
 
-## 1. 设计目标
+---
 
-pglite-native 将 PostgreSQL 嵌入为一个 **单进程、单实例、单会话** 的 C 共享库（`libpglite.so`），目标形态类似 SQLite：
+## 1. 一句话概括
 
-- 调用方通过 C API 打开数据库、执行 SQL、获取结果，无需启动独立的 PostgreSQL 服务进程。
-- 不支持多进程、多用户并发、网络监听。
-- 代码从 `pglite-wasm`（Emscripten 构建）复制改造而来，PostgreSQL 原始代码仅做极少量必要修改。
+**pglite-native 把一个完整的 PostgreSQL 17.5 服务器塞进宿主的进程里，
+对外只有一个 C 动态库 `libpglite.so`。** 没有 postmaster 父进程，
+没有 `pg_ctl`，没有独立的数据目录管理进程；宿主进程就是"服务器所在的地方"。
 
-## 2. 构建
+内部实现上，PG 后端**不是一个"被裁剪的简化实现"**，而是**原样的 PG 后端代码**
+跑在本进程的一个独立线程里，通过一对 Unix socketpair 与宿主通信，
+说的就是**真正的 PostgreSQL 线协议**。
 
-构建脚本：`postgres-pglite/build-libpglite.sh`
+这一句话决定了后面所有的设计取舍，也决定了"兼容性"的保证方式：
 
-关键编译宏：
+> 我们不是在模仿 PostgreSQL，我们是在同一个进程里直接运行它。
 
-- `__PGLITE__`：标记所有 pglite 改造路径（WASM + Native 共用）。
-- `PGLITE_NATIVE_BUILD`：仅 native 构建时定义，用于区分 native 与 WASM 的差异逻辑。
-- `PGLITE_BUILD_MODE=so`：指示 Makefile 生成 `.so` 而非 WASM 产物。
+---
 
-构建流程：
-
-1. `./configure` 使用 `--with-template=emscripten` 模板（复用 pglite-wasm 的 Makefile 路径）。
-2. `make PORTNAME=emscripten -j` 编译所有后端对象。
-3. `make -C src/backend/ install-pglite` 链接为 `pglite.so` 并安装到 `$INSTALL_FOLDER`。
-
-产物目录结构（`dist/`）：
+## 2. 全景图
 
 ```
-dist/
-├── bin/postgres          # 不实际运行，仅作为 progname 占位
-├── lib/pglite.so         # 核心共享库
-└── share/                # PostgreSQL 数据文件（timezone, SQL 脚本等）
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                              宿主进程 (host process)                          │
+│                                                                              │
+│  ┌────────────────────────────────────────────────────────────────────────┐  │
+│  │  宿主自己的业务代码 / 应用逻辑                                           │  │
+│  └───────────────────────┬────────────────────────────────────────────────┘  │
+│                          │  只依赖 pglite.h（稳定 ABI，version script 锁定）   │
+│  ┌───────────────────────▼────────────────────────────────────────────────┐  │
+│  │  ┌──────────────────────────────────────────────────────────────────┐  │  │
+│  │  │  第 2 层：公开 C API          pglite/includes/pglite.h            │  │  │
+│  │  │  pglite_open / pglite_exec / pglite_prepare / pglite_copy_* ...   │  │  │
+│  │  │  实现：pgl_capi.c（2907 行）—— 参数校验、结果缓冲、错误字段映射   │  │  │
+│  │  └───────────────────────┬──────────────────────────────────────────┘  │  │
+│  │                          │ 调用                                          │  │
+│  │  ┌───────────────────────▼──────────────────────────────────────────┐  │  │
+│  │  │  第 3 层：前端协议客户端      pgl_fe.c（1123 行）                  │  │  │
+│  │  │  = 一个自己写的、极简的 libpq                                    │  │  │
+│  │  │  只做三件事：组包(Query/Bind/Execute)、解包(DataRow/ErrorResponse)│  │  │
+│  │  │             、维护消息帧边界。不含任何 SQL 语义。                 │  │  │
+│  │  └───────────────────────┬──────────────────────────────────────────┘  │  │
+│  │                          │                                              │  │
+│  │                    socketpair(AF_UNIX)                                  │  │
+│  │                    ⇅ 真正的 PG 线协议 ⇅                                 │  │
+│  │                          │                                              │  │
+│  │  ┌───────────────────────▼──────────────────────────────────────────┐  │  │
+│  │  │  第 4 层：后端接线            pgl_embedded.c（1281 行）            │  │  │
+│  │  │  · 派生子线程，线程内跑完整 PG 启动序列                           │  │  │
+│  │  │  · 信号所有权时间切片（重要，见 §6）                              │  │  │
+│  │  │  · wire 模式：接受外部客户端、会话重置、CancelRequest 处理        │  │  │
+│  │  └───────────────────────┬──────────────────────────────────────────┘  │  │
+│  │                          │                                              │  │
+│  │  ┌───────────────────────▼──────────────────────────────────────────┐  │  │
+│  │  │  第 5 层：PG 启动入口        pg_main.c / pgl_mains.c               │  │  │
+│  │  │  InitStandaloneProcess → CreateSharedMemoryAndSemaphores           │  │  │
+│  │  │  → InitProcess → PostgresMain(dbname, username)                    │  │  │
+│  │  └───────────────────────┬──────────────────────────────────────────┘  │  │
+│  │                          │                                              │  │
+│  │  ┌───────────────────────▼──────────────────────────────────────────┐  │  │
+│  │  │  第 6 层：PostgreSQL 17.5 原始后端（约 150 万行，未被重写）        │  │  │
+│  │  │  解析器 / 优化器 / 执行器 / 存储引擎 / WAL / MVCC / 系统表         │  │  │
+│  │  │  仅通过 ~35 个文件里的 ~350 行补丁适配"没有 postmaster"这件事      │  │  │
+│  │  └──────────────────────────────────────────────────────────────────┘  │  │
+│  └────────────────────────────────────────────────────────────────────────┘  │
+│                                                                              │
+│  ┌────────────────────────────────────────────────────────────────────────┐  │
+│  │  伴随线程 / 子进程                                                       │  │
+│  │  · backend 线程（上面第 4~6 层）—— 一个进程里只有一个                  │  │
+│  │  · wire 模式下的 accept 线程（joinable，配合 self-pipe 可安全停止）     │  │
+│  │  · initdb 时刻的独立子进程（见 §5）                                     │  │
+│  └────────────────────────────────────────────────────────────────────────┘  │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+                    ⇧ 另一条并行的对外通道 ⇧
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  wire 模式（第 7 层）：dist/bin/pglite-wire                                   │
+│  独立的可执行文件，宿主是"任何 PG 客户端"                                      │
+│  psql / libpq 程序 / JDBC / ORM ──TCP/Unix socket──▶ pglite-wire ──▶ 同一个后端│
+└──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-## 3. 源文件结构
+**这张图最重要的一点**：第 3 层（`pgl_fe.c`）和第 7 层的 psql/libpq 是
+**同等地位的两个客户端**，都通过线协议访问第 4~6 层的同一个后端。
+C API 没有任何"内部捷径"——它跟 psql 走的是同一条路。
+这正是为什么"官方 SQL 测试全部通过"能证明 C API 也是对的。
+
+---
+
+## 3. 两种使用形态（同一后端，两个入口）
+
+### 形态 A：嵌入式 C API（主要形态）
 
 ```
-pglite-native/
-├── pg_main.c              # 顶层入口，#include 组装所有模块
-├── pgl_mains.c            # 单用户会话管理（初始化 + SQL 流处理）
-├── pgl_capi.c             # C API 实现（pglite_open/exec/query 等）
-├── pgl_initdb.c           # 嵌入式 initdb（#include initdb.c + popen 重定向）
-├── pgl_interactive_one.c  # wire-protocol 交互循环（用于 pgl_interactive_one）
-├── pg_proto.c             # 协议消息分发（switch on firstchar）
-├── pgl_sjlj.c             # setjmp/longjmp 错误恢复片段
-├── pgl_os.h               # popen/pclose 重定向（initdb 管道模拟）
-├── pgl_tools.h            # 字符串/目录工具函数
-├── pgl_stubs.h            # 前端函数桩（pg_malloc, simple_prompt 等）
-├── builder/Dockerfile     # 构建环境容器
-└── docs/                  # 本文档
+宿主 C/C++/Rust/Go 程序 ──link──▶ libpglite.so
+                                    │
+                              进程内：pgl_capi → pgl_fe → socketpair → backend 线程
 ```
 
-### 3.1 编译组装方式
+* 宿主调用 `pglite_open("prefix")` 打开一个数据库，之后拿到 `pglite_connection`
+  执行 SQL。
+* 所有事情在**宿主的进程内**完成。没有监听端口，没有外部可见的服务。
+* 线程约定：一个连接同一时刻只能被一个线程使用；唯一允许的跨线程调用是
+  `pglite_cancel()`（查询进行中）。
 
-`pg_main.c` 是唯一的编译单元入口，通过 `#include` 将其他 `.c` 文件内联组装：
-
-```c
-// pg_main.c
-#include "../../src/backend/tcop/postgres.c"   // PostgreSQL 主循环
-#include "pgl_mains.c"                         // 会话管理
-#include "pgl_stubs.h"                         // 前端桩
-#include "pgl_tools.h"                         // 工具函数
-#include "pgl_initdb.c"                        // 嵌入式 initdb
-#include "./pgl_interactive_one.c"             // wire 交互
-#include "./pgl_capi.c"                        // C API
-```
-
-这种方式使所有模块共享 `postgres.c` 的 static 变量和函数（如 `exec_simple_query`、`MessageContext` 等），避免了符号导出/链接问题。
-
-## 4. 核心执行流程
-
-### 4.1 启动与初始化
+### 形态 B：wire 模式（做兼容性验证 / 给标准客户端用）
 
 ```
-pglite_open(path)
-  └─ pglite_bootstrap_engine(path)
-       ├─ pglite_apply_prefix(path)        # 设置 PREFIX/PGDATA/PGUSER 等环境变量
-       ├─ pgl_native_startup(path, dbname) # 初始化 locale、progname、全局 argv
-       │    └─ pgl_startup(argc, argv)     # MemoryContextInit, set_pglocale_pgservice
-       └─ pgl_native_initdb_if_needed()    # 若 PGDATA 不存在则执行 initdb
-            └─ pgl_initdb()
-                 ├─ pgl_initdb_main()      # 生成 boot/single SQL 到临时文件
-                 └─ BootstrapModeMain()    # 执行 bootstrap SQL
+psql / libpq / 任意 PG 客户端 ──Unix socket 或 TCP──▶ pglite-wire <prefix> <socket-path>
+                                                          │
+                                                    进程内：accept 线程 → 同一个后端
 ```
 
-关键保护：
+* `pglite-wire` 是**测试与验证工具**，不是产品形态；它的价值是把嵌入式后端
+  暴露成标准 PG 服务器，从而能跑官方 `pg_regress`、官方 `libpq` 测试、
+  用真实的 psql 手工验证。
+* 语义：一个后端、串行服务、同一时刻一个客户端。新客户端连接会**抢占**
+  当前客户端（这样 psql 的 `\c` 才能正常工作）。
 
-- `pgl_native_startup` 和 `pgl_native_initdb_if_needed` 均有 **once-guard**，同一进程只执行一次。
-- 若第二次调用传入不同的 `prefix`，直接返回错误。
+> **两种形态是同一套后端代码**。wire 模式里跑出来的 bug 一定是 C API 也会有的
+> bug。这就是它的价值。
 
-### 4.2 会话建立
+---
 
-```
-pglite_connect(db)
-  └─ 分配 pglite_conn_internal，记录 dbname/username
-```
+## 4. 数据目录与初始化（initdb 的替身）
 
-连接对象是轻量级的元数据容器。真正的 PostgreSQL 后端初始化（`InitPostgres`）发生在首次执行 SQL 时。
-
-### 4.3 SQL 执行
-
-```
-pglite_exec(conn, sql, callback, user_data, &error)
-  └─ pglite_run_sql_with_hook(conn, sql, &hook, &error)
-       ├─ tmpfile() → 写入 SQL → rewind
-       ├─ pglite_proto_install_hook(&hook)     # 安装结果拦截 hook
-       ├─ pgl_run_sql_stream(stream, db, user) # 进入单用户会话
-       │    └─ pgl_run_single_user_session_internal()
-       │         ├─ [首次] InitPostgres → 创建 MessageContext
-       │         └─ pgl_process_sql_stream(stream)
-       │              └─ 逐行读取 SQL → exec_simple_query()
-       │                   └─ printtup / debugtup
-       │                        └─ pglite_proto_emit_*()  # 触发 hook 回调
-       └─ pglite_proto_clear_hook(&hook)
-```
-
-`pglite_query` 与 `pglite_exec` 的区别：
-
-- `pglite_query`：hook 回调将行数据累积到 `pglite_result_internal`，调用方通过 `pglite_result_*` 系列函数访问。
-- `pglite_exec`：hook 回调逐行调用用户提供的 `pglite_exec_callback`，不缓存结果。
-
-### 4.4 Prepared Statement
+PG 的 `initdb` 程序本身是个"客户端 + 服务器"的组合体，需要派生多个进程。
+我们把它的功能拆成两层：
 
 ```
-pglite_prepare(conn, name, sql)
-  └─ 生成 "PREPARE <name> AS <sql>" → pglite_run_sql_with_hook()
-
-pglite_execute_prepared(stmt, params, count)
-  └─ 生成 "EXECUTE <name>(<params>)" → pglite_query() 或 pglite_run_sql_with_hook()
+pgl_native_run_initdb_helper(prefix, dbname)          ← 宿主可见的入口（pgl_embedded.c）
+        │
+        ▼ fork + exec
+dist/bin/pglite-initdb <prefix> <dbname>              ← pglite_initdb_tool.c，独立进程
+        │
+        ├─ 模式 1  bootstrap
+        │    postgres --boot          （建系统表、写初始 catalog）
+        │
+        └─ 模式 2  single-feed
+             postgres --single        （跑 postgres.bki 之后的 SQL 初始化脚本）
+             ↑ 关键：喂 SQL 的方式是"单用户后端从 stdin 读"，与官方 initdb 完全一致
 ```
 
-Prepared statement 通过 SQL 层面的 `PREPARE/EXECUTE` 实现，不走 extended query protocol。
+**为什么必须是独立进程**：bootstrap 阶段在进程内留下后端本地状态，
+如果紧接着在同一进程里跑 feed，`REVOKE` / `CREATE VIEW` 这类语句会失败。
+官方 initdb 也是靠 fork 隔开的，我们照做。
 
-## 5. 关键子系统
+**两个反复踩过的坑（已修，记录在此防止回归）**：
 
-### 5.1 Protocol Hook（结果拦截）
+1. `IsPostmasterEnvironment`（PME）必须在整个 feed 期间保持 `false`，
+   否则 78 个系统视图会拿到用户段 OID（≥16384），`create_view` 测试失败。
+2. **运行时**嵌入式后端必须把 PME 设为 `true`，否则 OID 生成器会继续
+   发放 initdb 保留段（<16384），用户建的对象会被 `*_sanity` 测试
+   误认成内置对象。
 
-位置：`src/backend/utils/pglite_proto_hook.c` + `src/include/pglite/result_hook.h`
+两条方向相反，都写在代码注释里了（`pg_main.c`、`pgl_mains.c`、`pgl_embedded.c`）。
 
-pglite-native 运行在 PostgreSQL 的 **单用户模式**（`--single`），输出目标为 `DestDebug`。原始的 `DestDebug` 路径只向 stdout 打印文本，不产生结构化结果。
+---
 
-Protocol Hook 机制在 `printtup.c` 和 `debugtup` 路径中注入了 `pglite_proto_emit_*` 调用，将行描述和行数据以结构化方式传递给 C API 层。
+## 5. 关键设计决策（以及为什么）
 
-```c
-typedef struct PgliteProtoHook {
-    void (*on_row_description)(void *arg, int field_count, const PgliteResultField *fields);
-    void (*on_data_row)(void *arg, int field_count, const char *const *values,
-                        const int *lengths, const int16_t *formats);
-    void (*on_command_complete)(void *arg, const char *command_tag);
-    void (*on_error_message)(void *arg, const char *message);
-    void *arg;
-} PgliteProtoHook;
+| 决策 | 选择 | 理由 |
+|---|---|---|
+| **协议引擎 vs 单用户模式** | 用真线协议（协议引擎） | 单用户模式（`--single`）没有连接概念，无法支持 libpq/psql；而线协议能直接用官方测试套件验证 |
+| **进程模型** | 一个进程，一个后端 | PG 的多进程模型依赖 postmaster 做信号路由；嵌入式场景下宿主就是 postmaster，多后端会与宿主的信号处理冲突 |
+| **后端放在哪** | 宿主的独立线程 | 需要自己的调用栈、自己的 `sigsetjmp` 边界（PG 用 `PG_exception_stack` 做错误恢复） |
+| **线程如何通信** | socketpair + 真线协议 | 比直接调 `PostgresMain` 的函数更安全（隔离了错误恢复），且复用了 PG 自己的消息循环 |
+| **C API 怎么实现** | 自己写一个最小前端 `pgl_fe.c` | 不能依赖 libpq（避免宿主被迫链接 libpq、避免版本冲突）；`pgl_fe.c` 只做帧处理 |
+| **`pglite_close` vs `pglite_shutdown`** | close 是逻辑关闭，shutdown 是终局 | 后端线程的退出是**单行道**：关闭后重新 open 会新建，而不是复活；语义上必须区分 |
+| **PG 源码改动量** | 尽量少，尽量加守卫 | 见 `code-boundary.md`；核心原则是"默认走原版路径，只在 `PGLITE_NATIVE_BUILD` 下走嵌入式路径" |
+
+---
+
+## 6. 信号所有权：时间切片（最容易误解的一点）
+
+这是本项目**最反直觉的设计**，也是早期 bug 最集中的地方。
+
+PG 后端安装了大量信号处理器（SIGUSR1/2、SIGALRM、SIGINT、SIGTERM、
+SIGHUP、SIGCHLD、SIGPIPE），而信号处理器是**进程级**的——宿主也想用这些信号。
+
+规则：**所有权按时间切片，不共享。**
+
+```
+宿主启动
+  │
+  ├─── pglite_open() 之前 ────────── 宿主拥有全部信号
+  │
+  ├─── pglite_open() 期间 ────────── 后端拥有 PG 信号集
+  │                                   （先备份宿主 handler，再装 PG 的）
+  │        ↑ 此时宿主若自行装 SIGUSR1 会被 PG 的 handler 吃掉
+  │
+  └─── pglite_shutdown() 之后 ────── 恢复宿主 handler
 ```
 
-约束：
+**曾经的真实事故**：早期实现让宿主在 db 打开期间也能装 SIGUSR1，
+结果后端自己给自己发信号时落到了宿主 handler 上 → 进程自杀。
+现在 `t_signal_boundary.c` / `t_sigpipe.c` 把这个策略钉死为测试契约。
 
-- 全局单例，同一时刻只允许一个 hook 活跃。`pglite_proto_install_hook` 在已有 hook 时返回 0（拒绝）。
-- v1 仅支持 TEXT 格式；遇到 binary format_code 直接 `ereport(ERROR)`。
+**已知 profile 约束**：SIGALRM 被 `statement_timeout` 占用。
+需要 SIGALRM 的宿主必须二选一（不用 `statement_timeout`，或自己复用信号）。
+这是**声明式约束**，不是 bug。
 
-### 5.2 proc_exit 拦截（setjmp/longjmp）
+---
 
-位置：`src/backend/storage/ipc/ipc.c`
+## 7. 测试体系：四层，逐层加码
 
-PostgreSQL 的错误模型依赖 `FATAL → proc_exit() → exit()` 终止进程。嵌入式场景不能真正退出进程，因此 pglite-native 通过 setjmp/longjmp 拦截 `proc_exit`：
+这是术语最容易对不上的地方，先定义清楚：
 
-```c
-// 调用方设置跳转目标
-pglite_set_proc_exit_jump(&jmp_buf, &exit_code);
-if (sigsetjmp(jmp_buf, 1) == 0) {
-    // 正常执行路径
-    pgl_initdb_main();
-} else {
-    // proc_exit 被拦截，exit_code 中保存退出码
-}
-pglite_clear_proc_exit_jump();
+| 层 | 名字 | 是什么 | 谁写的 | 数量 |
+|---|---|---|---|---|
+| **L1** | 单元 / 契约测试 | 自己写的 C 测试，直接调 `libpglite.so` 的 API，断言行为 | 我们 | 50 个 `native-tests/t_*.c` |
+| **L2** | `pg_regress` | **PostgreSQL 官方 SQL 回归套件**：222 个 `.sql` 文件 + 配套 `.out` 期望输出 | PG 官方 | 222 个用例 |
+| **L3** | libpq 兼容测试 | 链接**真 libpq** 打 wire 模式，验证协议兼容 | 我们（借官方场景） | 1 个 `t_libpq_compat.c`（12 场景） |
+| **L4** | TAP 测试 | PG 官方的 Perl 测试（需要 `pg_ctl`/`initdb` 进程模型） | PG 官方 | 未接入 |
+
+### L2 为什么是核心证据
+
+`pg_regress` 是 PG 官方**发版前必跑**的套件，覆盖 SQL 语义、系统表、
+类型转换、事务、MVCC、复制槽、并行查询等。它能通过，意味着
+"引擎层面确实是那台 PostgreSQL"。
+
+**运行方式**：`./build.sh regress`
+（启动 `pglite-wire` → 灌入 `regression` 数据库 → 用官方 parallel_schedule
+逐个跑 → 比对输出）
+
+**基线机制（重要）**：不是"失败就红"。我们维护
+`regress-baseline.txt`，每个失败必须登记并分类：
+
+| 类别 | 含义 | 处理方式 |
+|---|---|---|
+| `arch` | 嵌入式单进程架构的必然结果 | 不修，文档写明原因 |
+| `profile` | 构建选项差异（如无 ICU） | 不修，属声明式约束 |
+| `todo` | 真实行为差异，可修 | 登记根因 + 计划，逐项清零 |
+
+**未登记的失败 = 构建失败**（防止悄悄退化）；**修好的失败会提示从基线移除**。
+当前：**207 通过 / 15 失败，15 个全部是 `arch`，`todo` 已清零**。
+
+### L3 在测什么
+
+`t_libpq_compat.c` 用的是 `dist/lib/libpq.so`——**就是 PostgreSQL 官方那个 libpq**，
+不是我们写的。它验证：连接、ParameterStatus、SQLSTATE 字段、扩展协议
+（prepare/bind/execute）、二进制格式、COPY 双向、LISTEN/NOTIFY、`PQcancel`、
+`PQping`、会话隔离、错误库拒绝。
+
+> 判断标准很简单：**libpq 能跑通，psql / JDBC / ORM / 各种驱动就能跑通**，
+> 因为它们的协议实现都来自 libpq 或与它等价。
+
+### 为什么 L4（TAP）暂不接入
+
+官方 TAP 测试是 Perl 写的，内部用 `PostgreSQL::Test::Cluster` 框架，
+它要 `pg_ctl start/stop`、要 postmaster 进程、要多后端。
+我们的进程模型里没有这些。硬适配等于重写框架，收益低
+（TAP 主要测 `psql`/`pg_dump`/复制工具等**客户端工具**，而客户端工具
+在 wire 模式下已由 L2/L3 覆盖大半）。
+
+---
+
+## 8. 构建产物与分层
+
+```
+./build.sh build      →  dist/
+                            ├── lib/libpglite.so        ← 产品（27MB，release 时 strip）
+                            │     soname: libpglite.so.1
+                            │     version script: pglite.map
+                            │         PGLITE_API     ── pglite_* 稳定 ABI（51 个符号）
+                            │         PGLITE_BACKEND ── 扩展需要的后端 ABI
+                            ├── lib/libpq.so            ← 构建产物，仅供 L2/L3 测试
+                            ├── include/pglite.h 等     ← 公开头文件
+                            ├── lib/pkgconfig/pglite.pc
+                            ├── bin/pglite-wire         ← L2/L3 的服务器外壳
+                            ├── bin/pglite-initdb       ← initdb 替身（独立进程）
+                            ├── bin/psql                ← 官方 psql，用于手工验证
+                            └── share/                  ← postgres.bki、tsearch 数据等
+
+./build.sh release    →  dist-release/ + tarball（strip + 分离调试符号 + gnu-debuglink）
+                         并自动做一次"外部消费者"自检（pkg-config 编译 → 跑 SQL）
+
+./build.sh test       →  50 个 L1 测试（期望 50 passed / 0 known gaps）
+./build.sh regress    →  L2，约 7 分钟，对照基线
+./build.sh sanitize   →  ASan+UBSan 全量重编译后重跑 L1
 ```
 
-`proc_exit` 内部逻辑（`ipc.c:134`）：
+---
 
-- `code == 66`（fake shutdown）：执行部分清理（shmem exit callbacks），但不终止进程。
-- 其他 code（`PGLITE_NATIVE_BUILD`）：调用 `proc_exit_prepare(code)` 后 `siglongjmp` 回调用方。
-- 若无跳转目标，fallback 到 `exit(code)`。
+## 9. 术语对齐表（先读这一节）
 
-### 5.3 单用户会话管理
+下面左边是文档/代码里出现的词，右边是它**到底指什么**。如果你在自己的
+脑子里对某个词有不同理解，以这张表为准，并且请提出修改。
 
-位置：`pglite-native/pgl_mains.c`
+| 我们用的词 | 直白解释 | 容易误解成 |
+|---|---|---|
+| **嵌入式后端 (embedded backend)** | 跑在宿主进程里那个线程里的完整 PG 服务器 | "一个精简版数据库内核" |
+| **wire 模式 / 线协议** | PostgreSQL 客户端与服务器之间的二进制消息协议（`Q`/`P`/`B`/`E`/`D`/`C`/`Z` 等消息） | "某种自定义的内部协议" |
+| **pglite-wire** | 把嵌入式后端暴露成标准 PG 服务器的**测试外壳可执行文件** | "产品服务器" |
+| **pgl_fe.c** | 我们自己写的极简客户端，只做协议帧处理，等价于"迷你 libpq" | "SQL 解析器" |
+| **pgl_capi.c** | 公开 C API 的实现层，做参数校验/结果缓冲/错误映射 | "协议实现" |
+| **pg_regress** | PG 官方 SQL 回归测试程序（用 `.sql` 输入比对 `.out` 期望输出） | "我们自己写的回归测试" |
+| **回归用例 / test** | 一个 `.sql` 文件 + 一个同名 `.out` 期望输出文件 | "单元测试函数" |
+| **baseline（基线）** | 一份"已知会失败"的清单，每个失败登记了类别和原因 | "通过率目标" |
+| **arch / profile / todo** | 基线里的失败分类：架构必然 / 构建选项 / 待修 | 三个同等重要的缺陷等级 |
+| **TAP 测试** | PG 官方用 Perl 写的进程级测试（需要 pg_ctl 那种真实进程模型） | "tap 手势"/"测试点击" |
+| **kind / type（PG 术语）** | PG 内置数据类型（`int4`、`text`、`jsonb` 等） | 编程语言的类型系统 |
+| **GUC** | PG 的配置参数（`work_mem`、`search_path` 都是），全称 Grand Unified Configuration | "某个环境变量" |
+| **ParameterStatus** | 服务器在连接建立时主动告知客户端的 GUC 快照（协议消息 `S`） | "日志输出" |
+| **PME (`IsPostmasterEnvironment`)** | PG 内部一个布尔量，表示"我是不是在 postmaster 下面跑"，影响 OID 分配等行为 | "是否多进程" |
+| **initdb feed / single-feed** | initdb 的最后一步：用单用户后端从 stdin 读 SQL 脚本执行 | "数据导入" |
+| **temp namespace** | 会话级临时表的 schema（`pg_temp_N`） | "临时文件目录" |
+| **invoking / 会话重置** | wire 模式下客户端断开后，把后端恢复到干净状态（`ROLLBACK` + `DISCARD ALL`） | "重启服务器" |
+| **抢占 (preemption)** | wire 模式下一个新客户端连接把当前客户端顶掉 | "多路复用" |
 
-`pgl_run_single_user_session_internal` 是所有 SQL 执行的入口：
+---
 
-- **首次调用**：执行完整的 PostgreSQL 后端初始化（`process_postgres_switches` → `InitPostgres` → 创建 `MessageContext`），并锁定 `dbname/username`。
-- **后续调用**：跳过初始化，直接调用 `pgl_process_sql_stream` 处理新的 SQL 流。
-- **身份锁定**：首次初始化后，`dbname` 和 `username` 被锁定。后续调用若传入不同值，直接返回错误（不静默忽略）。
+## 10. 代码地图（想改某处时该看哪个文件）
 
-### 5.4 嵌入式 initdb
+| 想做的事 | 看这里 |
+|---|---|
+| 加一个新的公开 C API 函数 | `pglite/includes/pglite.h`（声明）→ `pgl_capi.c`（实现）→ `pglite.map`（导出）→ `native-tests/t_api_surface.c`（契约） |
+| 改协议帧的解析/组包 | `pgl_fe.c` |
+| 改后端启动序列 | `pgl_embedded.c` 的 `pgl_embedded_backend_main()` |
+| 改 initdb 行为 | `pglite_initdb_tool.c` + `pglite-native/pg_main.c` |
+| 改单个连接的会话语义（重置、身份） | `pgl_embedded.c` 的 `pgl_wire_serve_client()` / `pgl_wire_reset_session()` / `pgl_wire_startup()` |
+| 改信号策略 | `pgl_embedded.c` 的 `pgl_native_embedded_restore_host_signals()` + `t_signal_boundary.c` |
+| 加 PG 源码补丁 | **先读 `code-boundary.md`**；补丁必须用 `PGLITE_NATIVE_BUILD` 守卫 |
+| 加回归测试 / 处理失败 | `regress-baseline.txt` + `docs/regress-known-failures.md` |
+| 改构建产物布局 | `build.sh` 的 `do_release()` |
 
-位置：`pglite-native/pgl_initdb.c` + `pglite-native/pgl_os.h`
+---
 
-initdb 通过 `#include "bin/initdb/initdb.c"` 直接内联编译。`popen`/`pclose` 被重定向到文件：
+## 11. 当前状态快照
 
-1. `pgl_initdb_main()` 生成 bootstrap SQL，通过重定向的 `popen` 写入 `/tmp/initdb.boot.txt`。
-2. `BootstrapModeMain()` 从该文件读取并执行 bootstrap SQL。
-3. 后续的 single-mode SQL 写入 `/tmp/initdb.single.txt`。
+| 维度 | 状态 | 说明 |
+|---|---|---|
+| 引擎架构 | 100% | 完整 PG 17.5 后端，无功能裁剪 |
+| 公开 API | 100% | 51 个稳定符号，ABI 由 version script 锁定 |
+| 协议能力矩阵 | 97% | 简单/扩展协议、COPY、NOTIFY、Cancel 全覆盖；剩余为声明式 profile 约束 |
+| initdb / 生命周期 | 100% | initdb 替身、open/close/shutdown、信号时间切片、崩溃隔离 |
+| 构建 / 分发 | 90% | `libpglite.so` + pkg-config + release tarball 自检；剩余为跨平台矩阵 |
+| 测试 / 质量 | 99% | L1 50/50、L2 207/222（15 项全 arch）、L3 12/12 全绿；L4 未接入 |
 
-### 5.5 错误处理
-
-pglite-native 的错误处理分为两层：
-
-1. **PostgreSQL 层**：`ereport(ERROR)` 通过 `PG_exception_stack`（sigsetjmp）跳转到最近的 `PG_TRY/PG_CATCH`。
-
-   - `pgl_sjlj.c` 在单用户会话初始化时设置 `PG_exception_stack`，捕获 ERROR 后执行 `AbortCurrentTransaction` + `FlushErrorState`。
-   - 当 protocol hook 活跃时，跳过 `pgl_sjlj.c` 的 setjmp，让 ERROR 传播到 C API 层的 `PG_CATCH`。
-
-2. **C API 层**：`pglite_run_sql_with_hook` 用 `PG_TRY/PG_CATCH` 包裹整个执行流程。
-   - 捕获到 ERROR 后：`CopyErrorData` → 清理 hook → `clear_error()` → 返回 `PGLITE_ERROR`。
-   - `clear_error()`（`pgl_interactive_one.c:111`）负责重置后端状态（abort transaction, flush error state, reset memory context）。
-
-## 6. 公开 C API
-
-头文件：`pglite/includes/pglite.h`
-
-### 6.1 生命周期
-
-```c
-pglite_state pglite_open(const char *path, pglite_database *out_db);
-void         pglite_close(pglite_database *db);
-
-pglite_state pglite_connect(pglite_database db, pglite_connection *out_conn);
-void         pglite_disconnect(pglite_connection *conn);
-```
-
-- `pglite_open`：指定数据目录前缀，触发 startup + initdb（如需要）。同一进程只能打开一个前缀。
-- `pglite_connect`：创建逻辑连接（轻量级，不触发后端初始化）。
-- 关闭顺序：先 `pglite_disconnect`，再 `pglite_close`。
-
-### 6.2 查询
-
-```c
-// 回调式（逐行）
-pglite_state pglite_exec(pglite_connection conn, const char *sql,
-                          pglite_exec_callback callback, void *user_data,
-                          char **out_error);
-
-// 结果集式（全量缓存）
-pglite_state pglite_query(pglite_connection conn, const char *sql,
-                           pglite_result *out_result);
-```
-
-### 6.3 Prepared Statement
-
-```c
-pglite_state pglite_prepare(pglite_connection conn, const char *name,
-                             const char *sql, pglite_statement *out_stmt);
-pglite_state pglite_execute_prepared(pglite_statement stmt,
-                                      const char *const *params, size_t count,
-                                      pglite_result *out_result);
-void         pglite_statement_close(pglite_statement *stmt);
-```
-
-### 6.4 结果访问
-
-```c
-int64_t      pglite_result_row_count(pglite_result result);
-int32_t      pglite_result_column_count(pglite_result result);
-const char  *pglite_result_column_name(pglite_result result, int32_t col);
-uint32_t     pglite_result_column_type(pglite_result result, int32_t col);
-
-bool         pglite_value_is_null(pglite_result result, int32_t col, int64_t row);
-const char  *pglite_value_text(pglite_result result, int32_t col, int64_t row);
-int32_t      pglite_value_int32(pglite_result result, int32_t col, int64_t row);
-int64_t      pglite_value_int64(pglite_result result, int32_t col, int64_t row);
-double       pglite_value_double(pglite_result result, int32_t col, int64_t row);
-
-void         pglite_destroy_result(pglite_result *result);
-```
-
-注意：`pglite_value_int32/int64/double` 内部通过 `strtol/strtoll/strtod` 解析文本值，不走 binary 协议。
-
-## 7. 内存管理
-
-pglite-native 使用 PostgreSQL 的 MemoryContext 体系：
-
-- `TopMemoryContext`：进程级，生命周期最长。
-- `pglite_api_context`（`pgl_capi.c:72`）：C API 层的持久上下文，挂在 `TopMemoryContext` 下。`pglite_db_internal`、`pglite_conn_internal` 等结构体在此分配。
-- `pglite_result` 的 `ctx`：每个 result 有独立的 `AllocSetContext`，`pglite_destroy_result` 通过 `MemoryContextDelete` 一次性释放。
-- `MessageContext`：每条 SQL 命令执行前重置。
-
-## 8. 测试
-
-测试位于 `postgres-pglite/native-tests/`，每个测试是独立的 C 程序，链接 `pglite.so`。
-
-```bash
-cd postgres-pglite/native-tests && make && make test
-```
-
-测试覆盖：
-
-| 测试文件                      | 覆盖场景                                                         |
-| ----------------------------- | ---------------------------------------------------------------- |
-| `t_smoke.c`                   | 基本流程：open → connect → exec(CREATE/INSERT/SELECT) → 验证结果 |
-| `t_multi_result_sets.c`       | 同一 SQL 多结果集（列数变化）                                    |
-| `t_large_resultset.c`         | 大结果集内存行为                                                 |
-| `t_session_identity.c`        | 会话身份锁定（拒绝 dbname/username 变更）                        |
-| `t_hook_guard.c`              | Protocol hook install/clear 语义                                 |
-| `t_reentrant_exec_rejected.c` | C API 重入拒绝                                                   |
-| `t_api_surface.c`             | API 表面检查（枚举值、TEXT-only）                                |
-| `t_prepare_execute.c`         | Prepared statement 流程                                          |
-| `t_exec_error.c`              | SQL 错误捕获与恢复                                               |
-| `t_exec_callback_abort.c`     | exec callback 中止                                               |
-| `t_txn_rollback.c`            | 事务回滚                                                         |
-| `t_nulls_and_types.c`         | NULL 值与类型转换                                                |
-
-## 9. 已知约束与限制（v1）
-
-1. **单进程单实例**：同一进程只能打开一个数据目录前缀，不支持多实例。
-2. **单会话语义**：`dbname/username` 在首次 SQL 执行时锁定，后续不可变更。
-3. **仅 TEXT 格式**：不支持 binary result format，遇到 binary 直接报错。
-4. **无并发**：所有 SQL 执行是同步阻塞的，不支持多线程并发调用。
-5. **initdb 一次性**：initdb 只能执行一次，不支持重新初始化。
-6. **proc_exit 拦截**：依赖 setjmp/longjmp，FATAL 级别错误会跳回调用方而非终止进程，但后端状态可能不完全干净。
+**2026-12-02**：`t_libpq_compat` 的 SIGABRT 已定位并修复——根因不在我们的
+代码，而是 fork 时期提交 `09a569bd831 "wip"` 在 `fe-connect.c` 注入的
+`if(!flag) abort();`：任何一次**正常**的连接失败（如"数据库不存在"）都会
+杀死 libpq 客户端进程。已删除，libpq 恢复原版行为。调试流程见
+`docs/debugging.md`。

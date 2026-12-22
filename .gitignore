@@ -59,3 +59,8 @@ pglite.js
 pglite.html
 *.map
 pglite-wasm/excluded.imports
+
+# pglite-native local build/release artifacts and reference checkouts
+/dist-release/
+/dist-release.tar.gz
+/references/

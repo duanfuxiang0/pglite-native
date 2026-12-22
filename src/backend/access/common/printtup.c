@@ -23,10 +23,6 @@
 #include "utils/memdebug.h"
 #include "utils/memutils.h"
 
-#ifdef PGLITE_NATIVE_BUILD
-#include "pglite/result_hook.h"
-#endif
-
 
 static void printtup_startup(DestReceiver *self, int operation,
 							 TupleDesc typeinfo);
@@ -173,13 +169,6 @@ SendRowDescriptionMessage(StringInfo buf, TupleDesc typeinfo,
 	int			natts = typeinfo->natts;
 	int			i;
 	ListCell   *tlist_item = list_head(targetlist);
-#ifdef PGLITE_NATIVE_BUILD
-	PgliteResultField *pgl_fields = NULL;
-
-	if (pglite_proto_hook_active())
-		pgl_fields = (PgliteResultField *)
-			palloc0(sizeof(PgliteResultField) * natts);
-#endif
 
 	/* tuple descriptor message type */
 	pq_beginmessage_reuse(buf, PqMsg_RowDescription);
@@ -249,37 +238,9 @@ SendRowDescriptionMessage(StringInfo buf, TupleDesc typeinfo,
 		pq_writeint16(buf, att->attlen);
 		pq_writeint32(buf, atttypmod);
 		pq_writeint16(buf, format);
-
-#ifdef PGLITE_NATIVE_BUILD
-		if (pgl_fields)
-		{
-			PgliteResultField *dst = &pgl_fields[i];
-
-			dst->name = pstrdup(NameStr(att->attname));
-			dst->table_oid = (uint32) resorigtbl;
-			dst->column_attno = (int32) resorigcol;
-			dst->type_oid = (uint32) atttypid;
-			dst->type_len = att->attlen;
-			dst->type_mod = atttypmod;
-			dst->format_code = format;
-		}
-#endif
 	}
 
 	pq_endmessage_reuse(buf);
-
-#ifdef PGLITE_NATIVE_BUILD
-	if (pgl_fields)
-	{
-		pglite_proto_emit_row_description(natts, pgl_fields);
-		for (i = 0; i < natts; ++i)
-		{
-			if (pgl_fields[i].name)
-				pfree((char *) pgl_fields[i].name);
-		}
-		pfree(pgl_fields);
-	}
-#endif
 }
 
 /*
@@ -348,11 +309,6 @@ printtup(TupleTableSlot *slot, DestReceiver *self)
 	StringInfo	buf = &myState->buf;
 	int			natts = typeinfo->natts;
 	int			i;
-#ifdef PGLITE_NATIVE_BUILD
-	const char **pgl_values = NULL;
-	int		   *pgl_lengths = NULL;
-	int16	   *pgl_formats = NULL;
-#endif
 
 	/* Set or update my derived attribute info, if needed */
 	if (myState->attrinfo != typeinfo || myState->nattrs != natts)
@@ -363,15 +319,6 @@ printtup(TupleTableSlot *slot, DestReceiver *self)
 
 	/* Switch into per-row context so we can recover memory below */
 	oldcontext = MemoryContextSwitchTo(myState->tmpcontext);
-
-#ifdef PGLITE_NATIVE_BUILD
-	if (pglite_proto_hook_active() && natts > 0)
-	{
-		pgl_values = (const char **) palloc(sizeof(char *) * natts);
-		pgl_lengths = (int *) palloc(sizeof(int) * natts);
-		pgl_formats = (int16 *) palloc(sizeof(int16) * natts);
-	}
-#endif
 
 	/*
 	 * Prepare a DataRow message (note buffer is in per-query context)
@@ -391,14 +338,6 @@ printtup(TupleTableSlot *slot, DestReceiver *self)
 		if (slot->tts_isnull[i])
 		{
 			pq_sendint32(buf, -1);
-#ifdef PGLITE_NATIVE_BUILD
-			if (pgl_values)
-			{
-				pgl_values[i] = NULL;
-				pgl_lengths[i] = -1;
-				pgl_formats[i] = thisState->format;
-			}
-#endif
 			continue;
 		}
 
@@ -419,16 +358,7 @@ printtup(TupleTableSlot *slot, DestReceiver *self)
 			char	   *outputstr;
 
 			outputstr = OutputFunctionCall(&thisState->finfo, attr);
-			int text_len = (int) strlen(outputstr);
-			pq_sendcountedtext(buf, outputstr, text_len);
-#ifdef PGLITE_NATIVE_BUILD
-			if (pgl_values)
-			{
-				pgl_values[i] = outputstr;
-				pgl_lengths[i] = text_len;
-				pgl_formats[i] = thisState->format;
-			}
-#endif
+			pq_sendcountedtext(buf, outputstr, strlen(outputstr));
 		}
 		else
 		{
@@ -436,24 +366,11 @@ printtup(TupleTableSlot *slot, DestReceiver *self)
 			bytea	   *outputbytes;
 
 			outputbytes = SendFunctionCall(&thisState->finfo, attr);
-			int byte_len = VARSIZE(outputbytes) - VARHDRSZ;
-			pq_sendint32(buf, byte_len);
-			pq_sendbytes(buf, VARDATA(outputbytes), byte_len);
-#ifdef PGLITE_NATIVE_BUILD
-			if (pgl_values)
-			{
-				pgl_values[i] = (const char *) VARDATA(outputbytes);
-				pgl_lengths[i] = byte_len;
-				pgl_formats[i] = thisState->format;
-			}
-#endif
+			pq_sendint32(buf, VARSIZE(outputbytes) - VARHDRSZ);
+			pq_sendbytes(buf, VARDATA(outputbytes),
+						 VARSIZE(outputbytes) - VARHDRSZ);
 		}
 	}
-
-#ifdef PGLITE_NATIVE_BUILD
-	if (pgl_values)
-		pglite_proto_emit_data_row(natts, pgl_values, pgl_lengths, pgl_formats);
-#endif
 
 	pq_endmessage_reuse(buf);
 
@@ -528,62 +445,13 @@ debugStartup(DestReceiver *self, int operation, TupleDesc typeinfo)
 {
 	int			natts = typeinfo->natts;
 	int			i;
-#ifdef PGLITE_NATIVE_BUILD
-	bool		quiet = pglite_proto_hook_active();
-#endif
 
 	/*
 	 * show the return type of the tuples
 	 */
-#ifdef PGLITE_NATIVE_BUILD
-	if (!quiet)
-#endif
-	{
-		for (i = 0; i < natts; ++i)
-			printatt((unsigned) i + 1, TupleDescAttr(typeinfo, i), NULL);
-		printf("\t----\n");
-	}
-
-#ifdef PGLITE_NATIVE_BUILD
-	/*
-	 * The native runtime executes queries via the interactive (DestDebug)
-	 * pipeline, not the libpq (DestRemote) printtup receiver. Emit protocol
-	 * hook events here too, so the native C API can capture results.
-	 */
-	if (pglite_proto_hook_active() && natts > 0)
-	{
-		PgliteResultField *pgl_fields;
-
-		pgl_fields = (PgliteResultField *)
-			palloc0(sizeof(PgliteResultField) * natts);
-
-		for (i = 0; i < natts; i++)
-		{
-			Form_pg_attribute att = TupleDescAttr(typeinfo, i);
-			int32 atttypmod = att->atttypmod;
-			Oid atttypid = getBaseTypeAndTypmod(att->atttypid, &atttypmod);
-
-			pgl_fields[i].name = pstrdup(NameStr(att->attname));
-			pgl_fields[i].table_oid = 0;
-			pgl_fields[i].column_attno = 0;
-			pgl_fields[i].type_oid = (uint32) atttypid;
-			pgl_fields[i].type_len = att->attlen;
-			pgl_fields[i].type_mod = atttypmod;
-			pgl_fields[i].format_code = 0;
-		}
-
-		pglite_proto_emit_row_description(natts, pgl_fields);
-		for (i = 0; i < natts; i++)
-		{
-			if (pgl_fields[i].name)
-				pfree((char *) pgl_fields[i].name);
-		}
-		pfree(pgl_fields);
-	}
-#else
-	(void) self;
-	(void) operation;
-#endif
+	for (i = 0; i < natts; ++i)
+		printatt((unsigned) i + 1, TupleDescAttr(typeinfo, i), NULL);
+	printf("\t----\n");
 }
 
 /* ----------------
@@ -601,30 +469,10 @@ debugtup(TupleTableSlot *slot, DestReceiver *self)
 	bool		isnull;
 	Oid			typoutput;
 	bool		typisvarlena;
-#ifdef PGLITE_NATIVE_BUILD
-	const char **pgl_values = NULL;
-	int		   *pgl_lengths = NULL;
-	int16	   *pgl_formats = NULL;
-	bool		quiet = pglite_proto_hook_active();
-#endif
 
 	for (i = 0; i < natts; ++i)
 	{
 		attr = slot_getattr(slot, i + 1, &isnull);
-#ifdef PGLITE_NATIVE_BUILD
-		if (pglite_proto_hook_active() && pgl_values == NULL && natts > 0)
-		{
-			pgl_values = (const char **) palloc(sizeof(char *) * natts);
-			pgl_lengths = (int *) palloc(sizeof(int) * natts);
-			pgl_formats = (int16 *) palloc(sizeof(int16) * natts);
-			memset(pgl_values, 0, sizeof(char *) * natts);
-			for (int j = 0; j < natts; j++)
-			{
-				pgl_lengths[j] = -1;
-				pgl_formats[j] = 0;
-			}
-		}
-#endif
 		if (isnull)
 			continue;
 		getTypeOutputInfo(TupleDescAttr(typeinfo, i)->atttypid,
@@ -632,45 +480,9 @@ debugtup(TupleTableSlot *slot, DestReceiver *self)
 
 		value = OidOutputFunctionCall(typoutput, attr);
 
-#ifdef PGLITE_NATIVE_BUILD
-		if (pgl_values)
-		{
-			pgl_values[i] = value;
-			pgl_lengths[i] = (int) strlen(value);
-			pgl_formats[i] = 0;
-		}
-#endif
-		/* Avoid dumping huge result sets when a protocol hook is consuming rows. */
-#ifdef PGLITE_NATIVE_BUILD
-		if (!quiet)
-#endif
-			printatt((unsigned) i + 1, TupleDescAttr(typeinfo, i), value);
+		printatt((unsigned) i + 1, TupleDescAttr(typeinfo, i), value);
 	}
-#ifdef PGLITE_NATIVE_BUILD
-	if (!quiet)
-#endif
-		printf("\t----\n");
-
-#ifdef PGLITE_NATIVE_BUILD
-	if (pgl_values)
-	{
-		pglite_proto_emit_data_row(natts, pgl_values, pgl_lengths, pgl_formats);
-		/*
-		 * Free OidOutputFunctionCall() results. The hook is synchronous; the
-		 * native C API copies values before returning to us.
-		 */
-		for (i = 0; i < natts; i++)
-		{
-			if (pgl_values[i])
-				pfree((char *) pgl_values[i]);
-		}
-		pfree(pgl_values);
-		pfree(pgl_lengths);
-		pfree(pgl_formats);
-	}
-#else
-	(void) self;
-#endif
+	printf("\t----\n");
 
 	return true;
 }

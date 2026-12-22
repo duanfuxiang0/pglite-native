@@ -8,20 +8,28 @@
 #include "utils/memutils.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include <unistd.h>
 
 #include "../pglite/includes/pglite.h"
 #include "../pglite/includes/pglite-native.h"
-#include "pglite/result_hook.h"
+#include "../pglite/includes/pglite-protocol.h"
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
 
-/* pglite-native error cleanup helper (see pglite-native/pgl_interactive_one.c). */
+/* pglite-native error cleanup helper (see pglite-native/pgl_error.c). */
 extern void clear_error(void);
 
 typedef struct pglite_db_internal {
@@ -34,13 +42,63 @@ typedef struct pglite_db_internal {
     bool initialized;
 } pglite_db_internal;
 
+typedef struct pglite_conn_internal pglite_conn_internal;
+
 typedef struct pglite_conn_internal {
     MemoryContext ctx;
     pglite_database owner;
     char *dbname;
     char *username;
     uint64 generation;
+    pglite_protocol_conn *proto;
+    /*
+     * Set by pglite_cancel() before it raises QueryCancelPending, and
+     * consumed by pglite_proto_run_query()/pglite_proto_run_exec() after the
+     * in-flight query has returned.  This prevents an unconsumed cancel from
+     * poisoning a later query.
+     */
+    volatile bool cancel_requested;
+    int wire_fd;
+    char wire_path[108];
+    pglite_notify_callback notify_callback;
+    void *notify_user_data;
+    char *err_sqlstate;
+    char *err_message;
+    char *err_detail;
+    char *err_hint;
+    int32_t err_position;
 } pglite_conn_internal;
+
+static void
+pglite_notify_drain(pglite_conn_internal *conn)
+{
+	char	   *channel = NULL;
+	char	   *payload = NULL;
+
+	if (conn == NULL || conn->proto == NULL)
+		return;
+
+	while (pglite_protocol_notify_poll(conn->proto, &channel, &payload))
+	{
+		if (conn->notify_callback != NULL)
+			conn->notify_callback(conn->notify_user_data, channel, payload);
+		free(channel);
+		free(payload);
+		channel = NULL;
+		payload = NULL;
+	}
+}
+
+typedef struct PgliteResultField
+{
+    char *name;
+    uint32 table_oid;
+    int32 column_attno;
+    uint32 type_oid;
+    int16 type_len;
+    int32 type_mod;
+    int16 format_code;
+} PgliteResultField;
 
 typedef struct pglite_result_internal {
     MemoryContext ctx;
@@ -55,23 +113,11 @@ typedef struct pglite_result_internal {
     char *error_message;
 } pglite_result_internal;
 
-typedef struct pglite_result_builder {
-    pglite_result_internal *result;
-    bool saw_description;
-} pglite_result_builder;
-
-typedef struct pglite_exec_builder {
-    pglite_exec_callback callback;
-    void *callback_arg;
-    char **column_names;
-    int32 column_count;
-    char **out_error;
-} pglite_exec_builder;
-
 typedef struct pglite_stmt_internal {
     MemoryContext ctx;
     pglite_connection connection;
     char *name;
+    char *sql;
     uint64 generation;
 } pglite_stmt_internal;
 
@@ -100,11 +146,63 @@ static volatile uint32 pglite_operation_in_flight = 0;
 static uint64 pglite_runtime_generation = 0;
 static pglite_db_internal *pglite_active_db = NULL;
 static pglite_conn_internal *pglite_active_conn = NULL;
+static void pglite_notify_drain(pglite_conn_internal *conn);
+static pglite_protocol_conn *pglite_resident_proto = NULL;
+static int pglite_root_lock_fd = -1;
+static bool pglite_terminal_closed = false;
+
+static void pglite_set_error(char **out_error, const char *message);
+
+static int
+pglite_root_lock_acquire(const char *prefix, char **out_error)
+{
+	char		path[PATH_MAX];
+	int			fd;
+
+	if (pglite_root_lock_fd >= 0)
+		return 0;
+
+	snprintf(path, sizeof(path), "%s/.pglite.lock", prefix);
+	fd = open(path, O_CREAT | O_RDWR, 0600);
+	if (fd < 0)
+	{
+		pglite_set_error(out_error, "cannot create data directory lock file");
+		return -1;
+	}
+	if (flock(fd, LOCK_EX | LOCK_NB) != 0)
+	{
+		close(fd);
+		pglite_set_error(out_error,
+						 "database directory is locked by another process");
+		return -1;
+	}
+	pglite_root_lock_fd = fd;
+	return 0;
+}
+
+static void
+pglite_root_lock_release(void)
+{
+	if (pglite_root_lock_fd >= 0)
+	{
+		(void) flock(pglite_root_lock_fd, LOCK_UN);
+		close(pglite_root_lock_fd);
+		pglite_root_lock_fd = -1;
+	}
+}
 
 static MemoryContext
 pglite_api_context(void)
 {
     static MemoryContext api_ctx = NULL;
+
+    /*
+     * With the out-of-process initdb helper the host process has not run
+     * main_post() yet, so TopMemoryContext may still be NULL.  Create the
+     * basic memory system before any palloc/initStringInfo call in the API.
+     */
+    if (TopMemoryContext == NULL)
+        MemoryContextInit();
 
     if (api_ctx == NULL)
         api_ctx = AllocSetContextCreate(TopMemoryContext,
@@ -182,65 +280,19 @@ pglite_conn_is_active(const pglite_conn_internal *conn)
     return conn->generation == pglite_runtime_generation;
 }
 
-static void
-pglite_free_string_array(char **items, int count)
-{
-    if (!items)
-        return;
-    for (int i = 0; i < count; i++)
-    {
-        if (items[i])
-            pfree(items[i]);
-    }
-    pfree(items);
-}
-
-static inline bool
-pglite_cell_is_binary(const int16_t *formats, int field_index)
-{
-    return formats != NULL && formats[field_index] == 1;
-}
+/*
+ * ---------------------------------------------------------------------------
+ * Protocol-engine result builders
+ * ---------------------------------------------------------------------------
+ */
 
 static void
-pglite_builder_row_description(void *arg, int field_count, const PgliteResultField *fields)
+pglite_proto_atexit(void)
 {
-    pglite_result_builder *builder = (pglite_result_builder *) arg;
-    pglite_result_internal *result = builder->result;
-
-    if (!result)
-        return;
-
-    MemoryContext old = MemoryContextSwitchTo(result->ctx);
-
-    result->column_count = field_count;
-    if (field_count > 0)
-    {
-        result->columns = (PgliteResultField *)
-            palloc0(sizeof(PgliteResultField) * field_count);
-        result->values = NULL;
-        result->lengths = NULL;
-        result->is_null = NULL;
-
-        for (int i = 0; i < field_count; i++)
-        {
-            if (fields[i].format_code == 1)
-                ereport(ERROR,
-                        (errmsg("binary result format is not supported by pglite native API")));
-
-            result->columns[i].table_oid = fields[i].table_oid;
-            result->columns[i].column_attno = fields[i].column_attno;
-            result->columns[i].type_oid = fields[i].type_oid;
-            result->columns[i].type_len = fields[i].type_len;
-            result->columns[i].type_mod = fields[i].type_mod;
-            result->columns[i].format_code = fields[i].format_code;
-            if (fields[i].name)
-                result->columns[i].name = pstrdup(fields[i].name);
-        }
-    }
-
-    MemoryContextSwitchTo(old);
-    builder->saw_description = true;
+    if (pglite_resident_proto != NULL)
+        (void) pglite_protocol_close(&pglite_resident_proto);
 }
+
 
 static bool
 pglite_result_ensure_capacity(pglite_result_internal *result, int64_t required_rows)
@@ -267,7 +319,6 @@ pglite_result_ensure_capacity(pglite_result_internal *result, int64_t required_r
         ? (bool *) repalloc(result->is_null, sizeof(bool) * total_cells)
         : (bool *) palloc(sizeof(bool) * total_cells);
 
-    /* Initialize newly-added slots */
     int64_t old_cells = result->row_capacity * result->column_count;
     for (int64_t i = old_cells; i < total_cells; i++)
     {
@@ -277,188 +328,6 @@ pglite_result_ensure_capacity(pglite_result_internal *result, int64_t required_r
     }
 
     result->row_capacity = new_capacity;
-    return true;
-}
-
-static void
-pglite_builder_data_row(void *arg, int field_count, const char *const *values,
-                        const int *lengths, const int16_t *formats)
-{
-    pglite_result_builder *builder = (pglite_result_builder *) arg;
-    pglite_result_internal *result = builder->result;
-
-    if (!result || field_count <= 0)
-        return;
-
-    if (!builder->saw_description)
-        return;
-
-    MemoryContext old = MemoryContextSwitchTo(result->ctx);
-
-    if (!pglite_result_ensure_capacity(result, result->row_count + 1))
-    {
-        MemoryContextSwitchTo(old);
-        ereport(ERROR,
-                (errmsg("pglite result allocation failed")));
-    }
-
-    int64_t base = result->row_count * result->column_count;
-
-    for (int i = 0; i < result->column_count; i++)
-    {
-        int64_t idx = base + i;
-        if (i >= field_count || lengths[i] < 0 || values[i] == NULL)
-        {
-            result->values[idx] = NULL;
-            result->lengths[idx] = 0;
-            result->is_null[idx] = true;
-            continue;
-        }
-
-        if (pglite_cell_is_binary(formats, i))
-            ereport(ERROR,
-                    (errmsg("binary result format is not supported by pglite native API")));
-
-        int copy_len = lengths[i];
-        char *copy = (char *) palloc(copy_len + 1);
-        memcpy(copy, values[i], copy_len);
-        copy[copy_len] = '\0';
-
-        result->values[idx] = copy;
-        result->lengths[idx] = copy_len;
-        result->is_null[idx] = false;
-    }
-
-    result->row_count += 1;
-    MemoryContextSwitchTo(old);
-}
-
-static void
-pglite_builder_error(void *arg, const char *message)
-{
-    pglite_result_builder *builder = (pglite_result_builder *) arg;
-    pglite_result_internal *result = builder ? builder->result : NULL;
-    const char *msg = message ? message : "pglite error";
-
-    if (!result)
-        return;
-
-    MemoryContext old = MemoryContextSwitchTo(result->ctx);
-    if (result->error_message)
-        pfree(result->error_message);
-    result->error_message = pstrdup(msg);
-    MemoryContextSwitchTo(old);
-}
-
-static void
-pglite_builder_command_complete(void *arg, const char *command_tag)
-{
-    pglite_result_builder *builder = (pglite_result_builder *) arg;
-    pglite_result_internal *result = builder ? builder->result : NULL;
-
-    if (!result)
-        return;
-
-    MemoryContext old = MemoryContextSwitchTo(result->ctx);
-    if (result->command_tag)
-        pfree(result->command_tag);
-    result->command_tag = pstrdup(command_tag ? command_tag : "");
-    MemoryContextSwitchTo(old);
-}
-
-static void
-pglite_exec_row_description(void *arg, int field_count, const PgliteResultField *fields)
-{
-    pglite_exec_builder *builder = (pglite_exec_builder *) arg;
-    int32 old_column_count = builder->column_count;
-
-    pglite_free_string_array(builder->column_names, old_column_count);
-    builder->column_names = NULL;
-    builder->column_count = field_count;
-
-    if (field_count <= 0)
-        return;
-
-    builder->column_names = (char **) palloc0(sizeof(char *) * field_count);
-    for (int i = 0; i < field_count; i++)
-    {
-        if (fields[i].format_code == 1)
-            ereport(ERROR,
-                    (errmsg("binary result format is not supported by pglite native API")));
-
-        if (fields[i].name)
-            builder->column_names[i] = pstrdup(fields[i].name);
-    }
-}
-
-static void
-pglite_exec_data_row(void *arg, int field_count, const char *const *values,
-                     const int *lengths, const int16_t *formats)
-{
-    pglite_exec_builder *builder = (pglite_exec_builder *) arg;
-
-    if (!builder->callback || field_count <= 0)
-        return;
-
-    char **row_values = (char **) palloc0(sizeof(char *) * field_count);
-
-    for (int i = 0; i < field_count; i++)
-    {
-        if (!values || i >= field_count || lengths[i] < 0 || values[i] == NULL)
-        {
-            row_values[i] = NULL;
-            continue;
-        }
-
-        if (pglite_cell_is_binary(formats, i))
-            ereport(ERROR,
-                    (errmsg("binary result format is not supported by pglite native API")));
-
-        int copy_len = lengths[i];
-        row_values[i] = (char *) palloc(copy_len + 1);
-        memcpy(row_values[i], values[i], copy_len);
-        row_values[i][copy_len] = '\0';
-    }
-
-    int cb_rc = builder->callback(builder->callback_arg,
-                                  field_count,
-                                  (const char *const *) row_values,
-                                  (const char *const *) builder->column_names);
-    pglite_free_string_array(row_values, field_count);
-
-    if (cb_rc != 0)
-        ereport(ERROR,
-                (errmsg("pglite_exec callback requested abort")));
-}
-
-static void
-pglite_exec_error(void *arg, const char *message)
-{
-    pglite_exec_builder *builder = (pglite_exec_builder *) arg;
-    char **out_error = builder ? builder->out_error : NULL;
-
-    if (!out_error || *out_error != NULL)
-        return;
-
-    *out_error = MemoryContextStrdup(pglite_api_context(),
-                                     message ? message : "pglite error");
-}
-
-static bool
-write_sql_to_stream(FILE *stream, const char *sql)
-{
-    size_t len = strlen(sql);
-    if (fwrite(sql, 1, len, stream) != len)
-        return false;
-
-    if (len == 0 || sql[len - 1] != '\n')
-    {
-        if (fputc('\n', stream) == EOF)
-            return false;
-    }
-
-    fflush(stream);
-    rewind(stream);
     return true;
 }
 
@@ -513,131 +382,192 @@ pglite_sql_starts_with_copy(const char *sql)
 	return p[4] == '\0' || isspace(p[4]) || p[4] == '(';
 }
 
-static pglite_state
-pglite_run_sql_with_hook(pglite_connection conn, const char *sql,
-                         PgliteProtoHook *hook, char **out_error)
+static int
+pglite_proto_columns_cb(void *arg, int32_t column_count,
+                        const char *const *names, const uint32_t *oids)
 {
-	FILE *stream = tmpfile();
-	pglite_state state = PGLITE_ERROR;
-	bool hook_installed = false;
-	int proc_exit_code = 0;
-	PgliteTerminationKind term_kind = PGLITE_TERM_NONE;
+    pglite_result_internal *result = (pglite_result_internal *) arg;
+    MemoryContext old;
 
-    if (out_error)
-        *out_error = NULL;
-
-    pglite_set_result_class(PGLITE_RESULT_OPERATION_ERROR);
-
-    if (!stream)
-        return PGLITE_ERROR;
-
-    if (!write_sql_to_stream(stream, sql))
+    old = MemoryContextSwitchTo(result->ctx);
+    result->column_count = column_count;
+    if (column_count > 0)
     {
-        fclose(stream);
-        return PGLITE_ERROR;
-    }
-
-	pglite_reset_last_termination();
-
-    PG_TRY();
-    {
-        if (hook)
+        result->columns = (PgliteResultField *)
+            palloc0(sizeof(PgliteResultField) * column_count);
+        for (int32_t i = 0; i < column_count; i++)
         {
-            if (!pglite_proto_install_hook(hook))
-            {
-                pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
-                pglite_set_error(out_error, "pglite protocol hook is already active");
-                fclose(stream);
-                return PGLITE_ERROR;
-            }
-            hook_installed = true;
+            result->columns[i].name = pstrdup(names && names[i] ? names[i] : "");
+            result->columns[i].type_oid = oids ? oids[i] : 0;
+            result->columns[i].format_code = 0;
         }
-
-        int rc = pgl_run_sql_stream(stream, conn->dbname, conn->username);
-        if (rc == 0)
-        {
-            pglite_set_result_class(PGLITE_RESULT_SUCCESS);
-            state = PGLITE_SUCCESS;
-        }
-		else if (pglite_consume_last_termination(&term_kind, &proc_exit_code))
-		{
-			char errbuf[160];
-
-			if (term_kind == PGLITE_TERM_PANIC)
-				snprintf(errbuf, sizeof(errbuf),
-						 "backend terminated via PANIC; runtime is BROKEN");
-			else
-				snprintf(errbuf, sizeof(errbuf),
-						 "backend terminated via proc_exit(%d); runtime is BROKEN",
-						 proc_exit_code);
-			pglite_set_result_class(PGLITE_RESULT_RUNTIME_BROKEN);
-			pglite_set_error(out_error, errbuf);
-			pglite_runtime_state = PGLITE_RUNTIME_BROKEN;
-            state = PGLITE_ERROR;
-        }
-        else
-            state = PGLITE_ERROR;
-
-        if (hook_installed)
-            pglite_proto_clear_hook(hook);
     }
-    PG_CATCH();
+    MemoryContextSwitchTo(old);
+    return 0;
+}
+
+static int
+pglite_proto_row_cb(void *arg, int32_t column_count,
+                    const char *const *names, const uint32_t *oids,
+                    const char *const *values, const int32_t *lengths,
+                    const int16_t *formats)
+{
+    pglite_result_internal *result = (pglite_result_internal *) arg;
+    MemoryContext old;
+    int64_t base;
+
+    (void) names;
+    (void) oids;
+
+    old = MemoryContextSwitchTo(result->ctx);
+    if (!pglite_result_ensure_capacity(result, result->row_count + 1))
     {
-        ErrorData *edata = CopyErrorData();
-
-        if (hook_installed)
-            pglite_proto_emit_error((edata && edata->message) ? edata->message
-                                                              : "pglite error");
-
-        if (hook_installed)
-            pglite_proto_clear_hook(hook);
-
-        if (out_error && *out_error == NULL && edata && edata->message)
-            *out_error = MemoryContextStrdup(pglite_api_context(), edata->message);
-
-        FreeErrorData(edata);
-        /* Ensure the embedded backend returns to a clean state for subsequent calls. */
-        clear_error();
-        pglite_set_result_class(PGLITE_RESULT_OPERATION_ERROR);
-        state = PGLITE_ERROR;
+        MemoryContextSwitchTo(old);
+        return 1;
     }
-    PG_END_TRY();
 
-    fclose(stream);
-    return state;
+    base = result->row_count * result->column_count;
+    for (int32_t i = 0; i < result->column_count; i++)
+    {
+        int64_t idx = base + i;
+
+        if (i >= column_count || values[i] == NULL || lengths[i] < 0)
+        {
+            result->values[idx] = NULL;
+            result->lengths[idx] = 0;
+            result->is_null[idx] = true;
+            continue;
+        }
+
+        char *copy = (char *) palloc((size_t) lengths[i] + 1);
+        memcpy(copy, values[i], (size_t) lengths[i]);
+        copy[lengths[i]] = '\0';
+
+        result->values[idx] = copy;
+        result->lengths[idx] = lengths[i];
+        result->is_null[idx] = false;
+        if (result->columns != NULL && formats != NULL)
+            result->columns[i].format_code = formats[i];
+    }
+
+    result->row_count++;
+    MemoryContextSwitchTo(old);
+    return 0;
+}
+
+static bool
+pglite_backend_died(void)
+{
+    return pglite_resident_proto != NULL && !pgl_native_embedded_alive();
+}
+
+static void
+pglite_conn_clear_error_fields(pglite_conn_internal *conn)
+{
+    if (conn == NULL)
+        return;
+    if (conn->err_sqlstate) { pfree(conn->err_sqlstate); conn->err_sqlstate = NULL; }
+    if (conn->err_message) { pfree(conn->err_message); conn->err_message = NULL; }
+    if (conn->err_detail) { pfree(conn->err_detail); conn->err_detail = NULL; }
+    if (conn->err_hint) { pfree(conn->err_hint); conn->err_hint = NULL; }
+    conn->err_position = 0;
+}
+
+static void
+pglite_conn_capture_error_fields(pglite_conn_internal *conn)
+{
+    const char *v;
+
+    if (conn == NULL || conn->proto == NULL)
+        return;
+    pglite_conn_clear_error_fields(conn);
+
+    v = pglite_protocol_error_field(conn->proto, 'C');
+    if (v != NULL && v[0] != '\0')
+        conn->err_sqlstate = MemoryContextStrdup(conn->ctx, v);
+    v = pglite_protocol_error_field(conn->proto, 'M');
+    if (v != NULL && v[0] != '\0')
+        conn->err_message = MemoryContextStrdup(conn->ctx, v);
+    v = pglite_protocol_error_field(conn->proto, 'D');
+    if (v != NULL && v[0] != '\0')
+        conn->err_detail = MemoryContextStrdup(conn->ctx, v);
+    v = pglite_protocol_error_field(conn->proto, 'H');
+    if (v != NULL && v[0] != '\0')
+        conn->err_hint = MemoryContextStrdup(conn->ctx, v);
+    conn->err_position = pglite_protocol_error_position(conn->proto);
 }
 
 static pglite_state
-pglite_run_sql_boundary_owned(pglite_connection conn, const char *sql,
-                              pglite_result *out_result, char **out_error)
+pglite_proto_fail(pglite_connection conn, char *proto_error,
+                  char **out_error, const char *fallback)
 {
+    pglite_conn_capture_error_fields(conn);
+    if (pglite_backend_died())
+    {
+        pglite_runtime_state = PGLITE_RUNTIME_BROKEN;
+        pglite_set_result_class(PGLITE_RESULT_RUNTIME_BROKEN);
+        pglite_set_error(out_error, "embedded backend terminated unexpectedly");
+        pglite_protocol_free_error(proto_error);
+        return PGLITE_ERROR;
+    }
     if (out_error)
-    {
+        *out_error = MemoryContextStrdup(pglite_api_context(),
+                                         proto_error ? proto_error : fallback);
+    pglite_protocol_free_error(proto_error);
+    pglite_set_result_class(PGLITE_RESULT_OPERATION_ERROR);
+    return PGLITE_ERROR;
+}
+
+static pglite_state
+pglite_proto_run_query(pglite_connection conn, const char *sql,
+                       pglite_result *out_result, char **out_error)
+{
+    char *proto_error = NULL;
+
+    if (out_error)
         *out_error = NULL;
-    }
     if (out_result)
-    {
         *out_result = NULL;
+
+    if (pglite_sql_starts_with_copy(sql))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error,
+                         "COPY is not supported in pglite native host ABI yet");
+        return PGLITE_ERROR;
     }
 
-	if (!out_result)
-	{
-		pglite_state state;
+    /* Consume any stale cancel before the new query starts. */
+    __atomic_store_n(&conn->cancel_requested, false, __ATOMIC_RELEASE);
+    pglite_conn_clear_error_fields(conn);
 
-		if (pglite_sql_starts_with_copy(sql))
-		{
-			pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
-			pglite_set_error(out_error,
-							 "COPY is not supported in pglite native host ABI yet");
-			return PGLITE_ERROR;
-		}
+    pglite_runtime_state = PGLITE_RUNTIME_EXECUTING;
 
-		pglite_runtime_state = PGLITE_RUNTIME_EXECUTING;
-		state = pglite_run_sql_with_hook(conn, sql, NULL, out_error);
-			if (pglite_runtime_state != PGLITE_RUNTIME_BROKEN)
-				pglite_runtime_state = PGLITE_RUNTIME_READY;
-			return state;
-		}
+    if (!out_result)
+    {
+        int rc = pglite_protocol_query(conn->proto, sql, NULL, NULL,
+                                       &proto_error);
+
+        if (rc != 0)
+        {
+            pglite_state fail = pglite_proto_fail(conn, proto_error, out_error,
+                                                  "pglite error");
+
+            if (pglite_runtime_state != PGLITE_RUNTIME_BROKEN)
+                pglite_runtime_state = PGLITE_RUNTIME_READY;
+            return fail;
+        }
+
+        pglite_runtime_state = PGLITE_RUNTIME_READY;
+        pglite_notify_drain(conn);
+        pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+        if (__atomic_exchange_n(&conn->cancel_requested, false, __ATOMIC_ACQ_REL))
+        {
+            (void) pglite_protocol_query(conn->proto, "SELECT 1;",
+                                         NULL, NULL, NULL);
+        }
+        return PGLITE_SUCCESS;
+    }
 
     MemoryContext ctx = AllocSetContextCreate(pglite_api_context(),
                                               "pglite_result",
@@ -646,43 +576,319 @@ pglite_run_sql_boundary_owned(pglite_connection conn, const char *sql,
         MemoryContextAllocZero(ctx, sizeof(pglite_result_internal));
     result->ctx = ctx;
 
-	pglite_result_builder builder = { .result = result, .saw_description = false };
-
-	if (pglite_sql_starts_with_copy(sql))
-	{
-		pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
-		pglite_set_error(out_error,
-						 "COPY is not supported in pglite native host ABI yet");
-		MemoryContextDelete(ctx);
-		return PGLITE_ERROR;
-	}
-
-	PgliteProtoHook hook = {
-        .on_row_description = pglite_builder_row_description,
-        .on_data_row = pglite_builder_data_row,
-        .on_command_complete = pglite_builder_command_complete,
-        .on_error_message = pglite_builder_error,
-        .arg = &builder
-    };
-
-    pglite_runtime_state = PGLITE_RUNTIME_EXECUTING;
-    pglite_state state = pglite_run_sql_with_hook(conn, sql, &hook, out_error);
-    if (pglite_runtime_state != PGLITE_RUNTIME_BROKEN)
-        pglite_runtime_state = PGLITE_RUNTIME_READY;
-
-    if (state != PGLITE_SUCCESS)
+    int rc = pglite_protocol_query_ex(conn->proto, sql,
+                                      pglite_proto_columns_cb, result,
+                                      pglite_proto_row_cb, result,
+                                      &proto_error);
+    if (rc != 0)
     {
-        if (out_error && *out_error == NULL &&
-            result->error_message && *result->error_message)
-            *out_error = MemoryContextStrdup(pglite_api_context(),
-                                             result->error_message);
+        pglite_state fail = pglite_proto_fail(conn, proto_error, out_error,
+                                              "pglite error");
+
         MemoryContextDelete(ctx);
-        return state;
+        if (pglite_runtime_state != PGLITE_RUNTIME_BROKEN)
+            pglite_runtime_state = PGLITE_RUNTIME_READY;
+        return fail;
+    }
+
+    const char *tag = pglite_protocol_command_tag(conn->proto);
+    if (tag != NULL && tag[0] != '\0')
+    {
+        MemoryContext old = MemoryContextSwitchTo(ctx);
+
+        result->command_tag = pstrdup(tag);
+        MemoryContextSwitchTo(old);
     }
 
     *out_result = result;
+    pglite_runtime_state = PGLITE_RUNTIME_READY;
+    pglite_notify_drain(conn);
+    pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+    if (__atomic_exchange_n(&conn->cancel_requested, false, __ATOMIC_ACQ_REL))
+    {
+        (void) pglite_protocol_query(conn->proto, "SELECT 1;",
+                                     NULL, NULL, NULL);
+    }
+    return PGLITE_SUCCESS;
+}
+
+static pglite_state
+pglite_proto_run_params(pglite_connection conn, const char *sql,
+                        const char *const *params, size_t param_count,
+                        pglite_result *out_result, char **out_error)
+{
+    char *proto_error = NULL;
+    pglite_protocol_param *pp = NULL;
+    int32_t pcount = (int32_t) param_count;
+
+    if (out_error)
+        *out_error = NULL;
+    if (out_result)
+        *out_result = NULL;
+
+    if (param_count > (size_t) INT32_MAX)
+    {
+        pglite_set_error(out_error, "too many parameters");
+        return PGLITE_ERROR;
+    }
+
+    if (pglite_sql_starts_with_copy(sql))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error,
+                         "COPY is not supported in pglite native host ABI yet");
+        return PGLITE_ERROR;
+    }
+
+    if (pcount > 0)
+    {
+        MemoryContext old = MemoryContextSwitchTo(pglite_api_context());
+
+        pp = (pglite_protocol_param *)
+            palloc0(sizeof(pglite_protocol_param) * pcount);
+        for (int32_t i = 0; i < pcount; i++)
+        {
+            if (params != NULL && params[i] != NULL)
+            {
+                pp[i].value = params[i];
+                pp[i].len = (int32_t) strlen(params[i]);
+                pp[i].format = 0;
+                pp[i].oid = 0;
+            }
+            else
+            {
+                pp[i].value = NULL;
+                pp[i].len = 0;
+                pp[i].format = 0;
+                pp[i].oid = 0;
+            }
+        }
+        MemoryContextSwitchTo(old);
+    }
+
+    __atomic_store_n(&conn->cancel_requested, false, __ATOMIC_RELEASE);
+    pglite_conn_clear_error_fields(conn);
+    pglite_runtime_state = PGLITE_RUNTIME_EXECUTING;
+
+    if (!out_result)
+    {
+        int rc = pglite_protocol_exec_params(conn->proto, sql, pp, pcount, 0,
+                                             NULL, NULL, NULL, NULL,
+                                             &proto_error);
+
+        if (pp)
+            pfree(pp);
+        pglite_runtime_state = PGLITE_RUNTIME_READY;
+        if (rc != 0)
+            return pglite_proto_fail(conn, proto_error, out_error, "pglite error");
+        pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+        return PGLITE_SUCCESS;
+    }
+
+    MemoryContext ctx = AllocSetContextCreate(pglite_api_context(),
+                                              "pglite_result",
+                                              ALLOCSET_DEFAULT_SIZES);
+    pglite_result_internal *result = (pglite_result_internal *)
+        MemoryContextAllocZero(ctx, sizeof(pglite_result_internal));
+    result->ctx = ctx;
+
+    int rc = pglite_protocol_exec_params(conn->proto, sql, pp, pcount, 0,
+                                         pglite_proto_columns_cb, result,
+                                         pglite_proto_row_cb, result,
+                                         &proto_error);
+    if (pp)
+        pfree(pp);
+
+    if (rc != 0)
+    {
+        pglite_state fail = pglite_proto_fail(conn, proto_error, out_error,
+                                              "pglite error");
+
+        MemoryContextDelete(ctx);
+        if (pglite_runtime_state != PGLITE_RUNTIME_BROKEN)
+            pglite_runtime_state = PGLITE_RUNTIME_READY;
+        return fail;
+    }
+
+    const char *tag = pglite_protocol_command_tag(conn->proto);
+    if (tag != NULL && tag[0] != '\0')
+    {
+        MemoryContext old = MemoryContextSwitchTo(ctx);
+
+        result->command_tag = pstrdup(tag);
+        MemoryContextSwitchTo(old);
+    }
+
+    *out_result = result;
+    pglite_runtime_state = PGLITE_RUNTIME_READY;
+    pglite_notify_drain(conn);
     pglite_set_result_class(PGLITE_RESULT_SUCCESS);
     return PGLITE_SUCCESS;
+}
+
+typedef struct PgliteProtoExecCtx
+{
+    pglite_exec_callback callback;
+    void *user_data;
+} PgliteProtoExecCtx;
+
+static int
+pglite_proto_exec_row_cb(void *arg, int32_t column_count,
+                         const char *const *names, const uint32_t *oids,
+                         const char *const *values, const int32_t *lengths,
+                         const int16_t *formats)
+{
+    PgliteProtoExecCtx *ctx = (PgliteProtoExecCtx *) arg;
+
+    (void) oids;
+    (void) lengths;
+    (void) formats;
+
+    if (ctx->callback == NULL)
+        return 0;
+
+    return ctx->callback(ctx->user_data, column_count, values, names) != 0
+        ? 1 : 0;
+}
+
+static pglite_state
+pglite_proto_run_exec(pglite_connection conn, const char *sql,
+                      pglite_exec_callback callback, void *user_data,
+                      char **out_error)
+{
+    PgliteProtoExecCtx ctx = { .callback = callback, .user_data = user_data };
+    char *proto_error = NULL;
+
+    if (out_error)
+        *out_error = NULL;
+
+    if (pglite_sql_starts_with_copy(sql))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error,
+                         "COPY is not supported in pglite native host ABI yet");
+        return PGLITE_ERROR;
+    }
+
+    __atomic_store_n(&conn->cancel_requested, false, __ATOMIC_RELEASE);
+    pglite_conn_clear_error_fields(conn);
+
+    pglite_runtime_state = PGLITE_RUNTIME_EXECUTING;
+    int rc = pglite_protocol_query(conn->proto, sql,
+                                   pglite_proto_exec_row_cb, &ctx,
+                                   &proto_error);
+    pglite_runtime_state = PGLITE_RUNTIME_READY;
+    if (__atomic_exchange_n(&conn->cancel_requested, false, __ATOMIC_ACQ_REL))
+    {
+        (void) pglite_protocol_query(conn->proto, "SELECT 1;",
+                                     NULL, NULL, NULL);
+    }
+
+    if (rc != 0)
+        return pglite_proto_fail(conn, proto_error, out_error,
+                                 "pglite_exec callback requested abort");
+
+    pglite_notify_drain(conn);
+    pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+    return PGLITE_SUCCESS;
+}
+
+/*
+ * COPY stream validator: pglite_copy_out() requires COPY ... TO STDOUT,
+ * pglite_copy_in() requires COPY ... FROM STDIN.  Server-side file paths and
+ * PROGRAM are rejected outright: the embedded backend runs with the host's
+ * privileges, so file/program COPY is a host-security boundary.
+ *
+ * The scan skips quoted strings and dollar quotes so a literal containing
+ * "TO '/x'" inside data cannot confuse the check.
+ */
+static bool
+pglite_sql_copy_stream_only(const char *sql, bool want_out)
+{
+    bool in_squote = false;
+    bool saw_direction = false;
+    bool saw_stream = false;
+    const char *p = sql;
+
+    while (*p != '\0')
+    {
+        if (in_squote)
+        {
+            if (*p == '\'')
+            {
+                if (p[1] == '\'')
+                    p += 2;
+                else
+                {
+                    in_squote = false;
+                    p++;
+                }
+                continue;
+            }
+            p++;
+            continue;
+        }
+        if (*p == '\'')
+        {
+            /* Quoted string right after TO/FROM means a file path. */
+            if (saw_direction && !saw_stream)
+                return false;
+            in_squote = true;
+            p++;
+            continue;
+        }
+        if ((p[0] == 'T' || p[0] == 't') &&
+            (p[1] == 'O' || p[1] == 'o') &&
+            (p == sql || isspace((unsigned char) p[-1])))
+        {
+            saw_direction = want_out;
+            p += 2;
+            continue;
+        }
+        if ((p[0] == 'F' || p[0] == 'f') &&
+            (p[1] == 'R' || p[1] == 'r') &&
+            (p[2] == 'O' || p[2] == 'o') &&
+            (p[3] == 'M' || p[3] == 'm') &&
+            (p == sql || isspace((unsigned char) p[-1])))
+        {
+            saw_direction = !want_out;
+            p += 4;
+            continue;
+        }
+        if ((p[0] == 'P' || p[0] == 'p') &&
+            pg_strncasecmp(p, "program", 7) == 0 &&
+            (p == sql || isspace((unsigned char) p[-1])) &&
+            (p[7] == '\0' || isspace((unsigned char) p[7])))
+            return false;
+        if ((p[0] == 'S' || p[0] == 's') &&
+            pg_strncasecmp(p, "stdout", 6) == 0 &&
+            (p == sql || isspace((unsigned char) p[-1])))
+        {
+            if (want_out && saw_direction)
+                saw_stream = true;
+            p += 6;
+            continue;
+        }
+        if ((p[0] == 'S' || p[0] == 's') &&
+            pg_strncasecmp(p, "stdin", 5) == 0 &&
+            (p == sql || isspace((unsigned char) p[-1])))
+        {
+            if (!want_out && saw_direction)
+                saw_stream = true;
+            p += 5;
+            continue;
+        }
+        p++;
+    }
+
+    return saw_direction && saw_stream;
+}
+
+static pglite_state
+pglite_run_sql_boundary_owned(pglite_connection conn, const char *sql,
+                              pglite_result *out_result, char **out_error)
+{
+    return pglite_proto_run_query(conn, sql, out_result, out_error);
 }
 
 static const char *
@@ -696,7 +902,13 @@ static const char *
 pglite_default_db(void)
 {
     const char *env = getenv("PGDATABASE");
-    return (env && *env) ? env : "template1";
+
+    /*
+     * Boot into "postgres", not template1: template1 has CREATE/TEMP revoked
+     * from PUBLIC (stock security default), which breaks non-superuser temp
+     * tables and surprises every client that expects a normal database.
+     */
+    return (env && *env) ? env : "postgres";
 }
 
 static const char *
@@ -746,9 +958,193 @@ pglite_apply_prefix(const char *prefix)
     setenv("PGSYSCONFDIR", effective_prefix, 1);
     setenv("PGDATA", data_dir, 1);
     setenv("PGUSER", "postgres", 1);
-    setenv("PGDATABASE", "template1", 1);
+    /*
+     * Do not set PGDATABASE here: pglite_default_db() reads it, and forcing
+     * "template1" made the embedded backend boot into a database where TEMP
+     * is revoked from PUBLIC.  The database is chosen by pglite_default_db()
+     * (env override, else "postgres") and passed explicitly.
+     */
     setenv("PGCLIENTENCODING", "UTF8", 1);
     setenv("LC_ALL", "C", 1);
+}
+
+/*
+ * ---------------------------------------------------------------------------
+ * Managed-root descriptor
+ * ---------------------------------------------------------------------------
+ *
+ * A pglite-managed data directory carries a pglite.json descriptor written
+ * after a successful initdb.  pglite_open() validates it (plus PG_VERSION,
+ * pg_control and pg_wal) and refuses directories it did not create.  The
+ * descriptor is deliberately byte-exact: we are the only writer.
+ */
+
+static bool
+pglite_read_pg_major(const char *prefix, int *major)
+{
+	char		path[PATH_MAX];
+	char		buf[32];
+	FILE	   *f;
+
+	snprintf(path, sizeof(path), "%s/base/PG_VERSION", prefix);
+	f = fopen(path, "r");
+	if (f == NULL)
+		return false;
+	if (fgets(buf, sizeof(buf), f) == NULL)
+	{
+		fclose(f);
+		return false;
+	}
+	fclose(f);
+	*major = atoi(buf);
+	return *major > 0;
+}
+
+static int
+pglite_descriptor_expected(const char *prefix, char *buf, size_t len)
+{
+	int			major;
+
+	if (!pglite_read_pg_major(prefix, &major))
+		return -1;
+	return snprintf(buf, len,
+					"{\n"
+					"  \"schema\": \"pglite-root-v1\",\n"
+					"  \"engineFamily\": \"native\",\n"
+					"  \"pgdata\": \"base\",\n"
+					"  \"postgresMajor\": %d,\n"
+					"  \"physicalFormat\": \"native-pg%d-v1\"\n"
+					"}\n",
+					major, major);
+}
+
+static int
+pglite_write_descriptor(const char *prefix)
+{
+	char		path[PATH_MAX];
+	char		tmp[PATH_MAX];
+	char		content[512];
+	int			n;
+	FILE	   *f;
+
+	n = pglite_descriptor_expected(prefix, content, sizeof(content));
+	if (n < 0 || (size_t) n >= sizeof(content))
+		return -1;
+
+	snprintf(tmp, sizeof(tmp), "%s/pglite.json.tmp", prefix);
+	snprintf(path, sizeof(path), "%s/pglite.json", prefix);
+
+	f = fopen(tmp, "w");
+	if (f == NULL)
+		return -1;
+	if (fwrite(content, 1, (size_t) n, f) != (size_t) n || fclose(f) != 0)
+	{
+		remove(tmp);
+		return -1;
+	}
+	if (rename(tmp, path) != 0)
+	{
+		remove(tmp);
+		return -1;
+	}
+	return 0;
+}
+
+static void
+pglite_remove_tree(const char *path)
+{
+	DIR		   *dir = opendir(path);
+	struct dirent *ent;
+
+	if (dir == NULL)
+	{
+		remove(path);
+		return;
+	}
+	while ((ent = readdir(dir)) != NULL)
+	{
+		char		child[PATH_MAX];
+		struct stat st;
+
+		if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+			continue;
+		snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+		if (lstat(child, &st) != 0)
+			continue;
+		if (S_ISDIR(st.st_mode))
+			pglite_remove_tree(child);
+		else
+			remove(child);
+	}
+	closedir(dir);
+	rmdir(path);
+}
+
+static bool
+pglite_validate_root(const char *prefix)
+{
+	char		path[PATH_MAX];
+	char		expected[512];
+	char		actual[512];
+	struct stat st;
+	int			major;
+	int			n;
+	FILE	   *f;
+	size_t		got;
+
+	snprintf(path, sizeof(path), "%s/base", prefix);
+	if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode))
+	{
+		fprintf(stderr, "[pglite] open refused: %s is not a real directory\n",
+				path);
+		return false;
+	}
+
+	if (!pglite_read_pg_major(prefix, &major) ||
+		major != atoi(PG_MAJORVERSION))
+	{
+		fprintf(stderr, "[pglite] open refused: PG_VERSION mismatch "
+				"(engine is %s)\n", PG_MAJORVERSION);
+		return false;
+	}
+
+	snprintf(path, sizeof(path), "%s/base/global/pg_control", prefix);
+	if (stat(path, &st) != 0 || st.st_size <= 0)
+	{
+		fprintf(stderr, "[pglite] open refused: pg_control missing or empty\n");
+		return false;
+	}
+
+	snprintf(path, sizeof(path), "%s/base/pg_wal", prefix);
+	if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode))
+	{
+		fprintf(stderr, "[pglite] open refused: pg_wal missing\n");
+		return false;
+	}
+
+	n = pglite_descriptor_expected(prefix, expected, sizeof(expected));
+	if (n < 0)
+		return false;
+
+	snprintf(path, sizeof(path), "%s/pglite.json", prefix);
+	f = fopen(path, "r");
+	if (f == NULL)
+	{
+		fprintf(stderr, "[pglite] open refused: not a pglite-managed "
+				"directory (pglite.json missing)\n");
+		return false;
+	}
+	got = fread(actual, 1, sizeof(actual) - 1, f);
+	fclose(f);
+	actual[got] = '\0';
+
+	if (got != (size_t) n || memcmp(actual, expected, (size_t) n) != 0)
+	{
+		fprintf(stderr, "[pglite] open refused: pglite.json does not match "
+				"this engine\n");
+		return false;
+	}
+	return true;
 }
 
 static bool
@@ -765,7 +1161,7 @@ pglite_bootstrap_engine(const char *path)
 
 	if (initialized)
 	{
-		if (strncmp(active_prefix, effective_path, PATH_MAX) != 0)
+		if (strcmp(active_prefix, effective_path) != 0)
 		{
 			pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
 			return false;
@@ -775,15 +1171,50 @@ pglite_bootstrap_engine(const char *path)
 
     pglite_apply_prefix(path);
 
-	pglite_runtime_state = PGLITE_RUNTIME_OPENING;
+	{
+		char		pg_version[PATH_MAX];
+		bool		fresh;
 
-	if (pgl_native_startup(effective_path, pglite_default_db()) != 0)
-		return false;
+		snprintf(pg_version, sizeof(pg_version), "%s/base/PG_VERSION",
+				 effective_path);
+		fresh = (access(pg_version, F_OK) != 0);
 
-	pglite_runtime_state = PGLITE_RUNTIME_BOOTSTRAPPING;
+		if (!fresh && !pglite_validate_root(effective_path))
+		{
+			pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+			return false;
+		}
 
-	if (pgl_native_initdb_if_needed() < 0)
-		return false;
+		pglite_runtime_state = PGLITE_RUNTIME_OPENING;
+
+		if (pgl_native_startup(effective_path, pglite_default_db()) != 0)
+			return false;
+
+		pglite_runtime_state = PGLITE_RUNTIME_BOOTSTRAPPING;
+
+		if (pgl_native_run_initdb_helper(effective_path,
+										 pglite_default_db()) != 0)
+		{
+			/*
+			 * A failed initdb must not leave a partial cluster behind;
+			 * only remove directories this call created.
+			 */
+			if (fresh)
+			{
+				char		base[PATH_MAX];
+
+				snprintf(base, sizeof(base), "%s/base", effective_path);
+				pglite_remove_tree(base);
+			}
+			return false;
+		}
+
+		if (fresh && pglite_write_descriptor(effective_path) != 0)
+		{
+			fprintf(stderr, "[pglite] failed to write pglite.json\n");
+			return false;
+		}
+	}
 
 	strlcpy(active_prefix, effective_path, sizeof(active_prefix));
 	initialized = true;
@@ -811,6 +1242,12 @@ pglite_open(const char *path, pglite_database *out_db)
 	 */
 	ExitOnAnyError = false;
 
+	if (pglite_terminal_closed)
+	{
+		pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+		return PGLITE_ERROR;
+	}
+
 	if (!pglite_begin_operation(NULL))
 		return PGLITE_ERROR;
 
@@ -824,6 +1261,22 @@ pglite_open(const char *path, pglite_database *out_db)
     effective_path = pglite_normalize_prefix(path,
                                              normalized_prefix,
                                              sizeof(normalized_prefix));
+
+    {
+        char	   *lock_error = NULL;
+
+        if (pglite_root_lock_acquire(effective_path, &lock_error) != 0)
+        {
+            pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+            if (lock_error != NULL)
+            {
+                fprintf(stderr, "[pglite] open refused: %s\n", lock_error);
+                pfree(lock_error);
+            }
+            pglite_end_operation();
+            return PGLITE_ERROR;
+        }
+    }
 
     MemoryContext ctx = pglite_api_context();
 
@@ -841,6 +1294,7 @@ pglite_open(const char *path, pglite_database *out_db)
 
     if (!bootstrap_ok)
     {
+        pglite_root_lock_release();
         if (pglite_runtime_state != PGLITE_RUNTIME_BROKEN)
             pglite_runtime_state = PGLITE_RUNTIME_CLOSED;
         pglite_end_operation();
@@ -863,7 +1317,6 @@ pglite_open(const char *path, pglite_database *out_db)
     db->default_username = MemoryContextStrdup(ctx, pglite_default_user());
     db->generation = ++pglite_runtime_generation;
     db->initialized = true;
-
     *out_db = db;
     pglite_active_db = db;
     pglite_active_conn = NULL;
@@ -947,6 +1400,18 @@ pglite_connect(pglite_database db, pglite_connection *out_conn)
         return PGLITE_ERROR;
     }
 
+    if (pglite_resident_proto == NULL)
+    {
+        if (pglite_protocol_open(db->prefix, db->default_dbname,
+                                 &pglite_resident_proto) != 0)
+        {
+            pglite_set_result_class(PGLITE_RESULT_OPERATION_ERROR);
+            pglite_end_operation();
+            return PGLITE_ERROR;
+        }
+        atexit(pglite_proto_atexit);
+    }
+
     MemoryContext ctx = pglite_api_context();
 
     pglite_conn_internal *conn = (pglite_conn_internal *)
@@ -957,6 +1422,8 @@ pglite_connect(pglite_database db, pglite_connection *out_conn)
     conn->dbname = MemoryContextStrdup(ctx, db->default_dbname);
     conn->username = MemoryContextStrdup(ctx, db->default_username);
     conn->generation = db->generation;
+    conn->proto = pglite_resident_proto;
+    conn->wire_fd = -1;
 
     *out_conn = conn;
     pglite_active_conn = conn;
@@ -975,6 +1442,38 @@ pglite_disconnect(pglite_connection *conn_ptr)
         return;
 
     pglite_conn_internal *conn = *conn_ptr;
+
+    /*
+     * Reset session-scoped state before releasing the handle.  The resident
+     * backend is reused by the next pglite_open()/pglite_connect() pair, so a
+     * plain handle free would leak TEMP tables, prepared statements, cursors
+     * and session GUCs across the logical close/reopen boundary.
+     *
+     * DISCARD ALL cannot run inside a transaction block, hence the ROLLBACK.
+     * ROLLBACK outside a transaction is a WARNING, not an error.
+     */
+    if (pglite_runtime_state == PGLITE_RUNTIME_READY &&
+        pglite_conn_is_active(conn))
+    {
+        /*
+         * ROLLBACK and DISCARD ALL must be separate simple queries: a
+         * multi-statement simple query runs inside an implicit transaction
+         * block, and DISCARD ALL is not allowed there.
+         */
+        (void) pglite_protocol_query(conn->proto, "ROLLBACK;",
+                                     NULL, NULL, NULL);
+        (void) pglite_protocol_query(conn->proto, "DISCARD ALL;",
+                                     NULL, NULL, NULL);
+    }
+
+    if (conn->wire_fd >= 0)
+    {
+        (void) pgl_native_wire_stop();
+        close(conn->wire_fd);
+        unlink(conn->wire_path);
+        conn->wire_fd = -1;
+    }
+
     if (pglite_active_conn == conn)
         pglite_active_conn = NULL;
 
@@ -1027,29 +1526,563 @@ pglite_exec(pglite_connection conn, const char *sql,
 		return PGLITE_ERROR;
 	}
 
-    pglite_exec_builder builder = {
-        .callback = callback,
-        .callback_arg = user_data,
-        .column_names = NULL,
-        .column_count = 0,
-        .out_error = out_error
-    };
-
-    PgliteProtoHook hook = {
-        .on_row_description = pglite_exec_row_description,
-        .on_data_row = pglite_exec_data_row,
-        .on_error_message = pglite_exec_error,
-        .arg = &builder
-    };
-
-    pglite_runtime_state = PGLITE_RUNTIME_EXECUTING;
-    pglite_state state = pglite_run_sql_with_hook(conn, sql, &hook, out_error);
-    if (pglite_runtime_state != PGLITE_RUNTIME_BROKEN)
-        pglite_runtime_state = PGLITE_RUNTIME_READY;
-
-    pglite_free_string_array(builder.column_names, builder.column_count);
+    pglite_state state = pglite_proto_run_exec(conn, sql, callback,
+                                               user_data, out_error);
     pglite_end_operation();
     return state;
+}
+
+typedef struct PgliteMultiBuilder
+{
+    pglite_result_internal **items;
+    size_t count;
+    size_t capacity;
+    pglite_result_internal *current;
+} PgliteMultiBuilder;
+
+static pglite_result_internal *
+pglite_multi_new_result(PgliteMultiBuilder *b)
+{
+    MemoryContext ctx = AllocSetContextCreate(pglite_api_context(),
+                                              "pglite_result",
+                                              ALLOCSET_DEFAULT_SIZES);
+    pglite_result_internal *result = (pglite_result_internal *)
+        MemoryContextAllocZero(ctx, sizeof(pglite_result_internal));
+
+    result->ctx = ctx;
+
+    if (b->count == b->capacity)
+    {
+        size_t new_cap = b->capacity == 0 ? 4 : b->capacity * 2;
+        pglite_result_internal **items = (pglite_result_internal **)
+            realloc(b->items, new_cap * sizeof(*items));
+
+        if (items == NULL)
+        {
+            MemoryContextDelete(ctx);
+            return NULL;
+        }
+        b->items = items;
+        b->capacity = new_cap;
+    }
+
+    b->items[b->count++] = result;
+    b->current = result;
+    return result;
+}
+
+static int
+pglite_multi_columns_cb(void *arg, int32_t column_count,
+                        const char *const *names, const uint32_t *oids)
+{
+    PgliteMultiBuilder *b = (PgliteMultiBuilder *) arg;
+    pglite_result_internal *result = pglite_multi_new_result(b);
+    MemoryContext old;
+
+    if (result == NULL)
+        return 1;
+
+    old = MemoryContextSwitchTo(result->ctx);
+    result->column_count = column_count;
+    if (column_count > 0)
+    {
+        result->columns = (PgliteResultField *)
+            palloc0(sizeof(PgliteResultField) * column_count);
+        for (int32_t i = 0; i < column_count; i++)
+        {
+            result->columns[i].name = pstrdup(names && names[i] ? names[i] : "");
+            result->columns[i].type_oid = oids ? oids[i] : 0;
+            result->columns[i].format_code = 0;
+        }
+    }
+    MemoryContextSwitchTo(old);
+    return 0;
+}
+
+static int
+pglite_multi_row_cb(void *arg, int32_t column_count,
+                    const char *const *names, const uint32_t *oids,
+                    const char *const *values, const int32_t *lengths,
+                    const int16_t *formats)
+{
+    PgliteMultiBuilder *b = (PgliteMultiBuilder *) arg;
+    pglite_result_internal *result = b->current;
+    MemoryContext old;
+    int64_t base;
+
+    (void) names;
+    (void) oids;
+
+    if (result == NULL)
+    {
+        result = pglite_multi_new_result(b);
+        if (result == NULL)
+            return 1;
+    }
+
+    old = MemoryContextSwitchTo(result->ctx);
+    if (!pglite_result_ensure_capacity(result, result->row_count + 1))
+    {
+        MemoryContextSwitchTo(old);
+        return 1;
+    }
+
+    base = result->row_count * result->column_count;
+    for (int32_t i = 0; i < result->column_count; i++)
+    {
+        int64_t idx = base + i;
+
+        if (i >= column_count || values[i] == NULL || lengths[i] < 0)
+        {
+            result->values[idx] = NULL;
+            result->lengths[idx] = 0;
+            result->is_null[idx] = true;
+            continue;
+        }
+
+        char *copy = (char *) palloc((size_t) lengths[i] + 1);
+        memcpy(copy, values[i], (size_t) lengths[i]);
+        copy[lengths[i]] = '\0';
+        result->values[idx] = copy;
+        result->lengths[idx] = lengths[i];
+        result->is_null[idx] = false;
+        if (result->columns != NULL && formats != NULL)
+            result->columns[i].format_code = formats[i];
+    }
+    result->row_count++;
+    MemoryContextSwitchTo(old);
+    return 0;
+}
+
+static int
+pglite_multi_command_cb(void *arg, const char *command_tag)
+{
+    PgliteMultiBuilder *b = (PgliteMultiBuilder *) arg;
+    pglite_result_internal *result = b->current;
+    MemoryContext old;
+
+    /*
+     * A command-only statement creates a fresh result; a SELECT result is the
+     * current one (created by RowDescription) and receives its tag here.
+     */
+    if (result == NULL || result->command_tag != NULL)
+    {
+        result = pglite_multi_new_result(b);
+        if (result == NULL)
+            return 1;
+    }
+
+    old = MemoryContextSwitchTo(result->ctx);
+    result->command_tag = pstrdup(command_tag ? command_tag : "");
+    MemoryContextSwitchTo(old);
+    return 0;
+}
+
+PGLITE_API pglite_state
+pglite_query_all(pglite_connection conn, const char *sql,
+                 pglite_result **out_results, size_t *out_count,
+                 char **out_error)
+{
+    PgliteMultiBuilder b = {0};
+    char *proto_error = NULL;
+
+    if (out_error)
+        *out_error = NULL;
+    if (out_results)
+        *out_results = NULL;
+    if (out_count)
+        *out_count = 0;
+    if (!conn || !sql || !out_results || !out_count)
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        return PGLITE_ERROR;
+    }
+
+    if (!pglite_begin_operation(out_error))
+        return PGLITE_ERROR;
+    if (!pglite_require_runtime_ready(out_error) ||
+        !pglite_conn_is_active(conn))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error, "connection handle is not active");
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    if (pglite_sql_starts_with_copy(sql))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error,
+                         "COPY is not supported in pglite_query_all; "
+                         "use pglite_copy_out/in");
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    pglite_runtime_state = PGLITE_RUNTIME_EXECUTING;
+    int rc = pglite_protocol_query_ex2(conn->proto, sql,
+                                       pglite_multi_columns_cb, &b,
+                                       pglite_multi_row_cb, &b,
+                                       pglite_multi_command_cb, &b,
+                                       &proto_error);
+    pglite_runtime_state = PGLITE_RUNTIME_READY;
+
+    if (rc != 0)
+    {
+        if (out_error)
+            *out_error = MemoryContextStrdup(pglite_api_context(),
+                                             proto_error ? proto_error
+                                                         : "pglite error");
+        pglite_protocol_free_error(proto_error);
+        for (size_t i = 0; i < b.count; i++)
+            pglite_destroy_result(&b.items[i]);
+        free(b.items);
+        pglite_set_result_class(PGLITE_RESULT_OPERATION_ERROR);
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    *out_results = (pglite_result *) b.items;
+    *out_count = b.count;
+    pglite_notify_drain(conn);
+    pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+    pglite_end_operation();
+    return PGLITE_SUCCESS;
+}
+
+PGLITE_API void
+pglite_free_results(pglite_result *results, size_t count)
+{
+    if (results == NULL)
+        return;
+    for (size_t i = 0; i < count; i++)
+        pglite_destroy_result(&results[i]);
+    free(results);
+}
+
+typedef struct PgliteBatchCtx
+{
+    pglite_exec_callback callback;
+    void *user_data;
+    int64_t rows;
+} PgliteBatchCtx;
+
+static int
+pglite_batch_row_cb(void *arg, int32_t column_count,
+                    const char *const *names, const uint32_t *oids,
+                    const char *const *values, const int32_t *lengths,
+                    const int16_t *formats)
+{
+    PgliteBatchCtx *ctx = (PgliteBatchCtx *) arg;
+
+    (void) oids;
+    (void) lengths;
+    (void) formats;
+
+    ctx->rows++;
+    if (ctx->callback == NULL)
+        return 0;
+    return ctx->callback(ctx->user_data, column_count, values, names) != 0
+        ? 1 : 0;
+}
+
+static pglite_state
+pglite_batch_command(pglite_connection conn, const char *sql,
+                     const char *const *params, size_t param_count,
+                     char **out_error)
+{
+    if (param_count > 0)
+        return pglite_proto_run_params(conn, sql, params, param_count,
+                                       NULL, out_error);
+    return pglite_proto_run_query(conn, sql, NULL, out_error);
+}
+
+PGLITE_API pglite_state
+pglite_query_batch(pglite_connection conn, const char *sql,
+                   const char *const *params, size_t param_count,
+                   int32_t batch_size, pglite_exec_callback callback,
+                   void *user_data, size_t *out_batches, char **out_error)
+{
+    static uint32 batch_counter = 0;
+    char cursor[64];
+    char *declare_sql = NULL;
+    char *fetch_sql = NULL;
+    char *close_sql = NULL;
+    PgliteBatchCtx ctx = { .callback = callback, .user_data = user_data };
+    size_t batches = 0;
+    pglite_state state = PGLITE_ERROR;
+
+    if (out_error)
+        *out_error = NULL;
+    if (out_batches)
+        *out_batches = 0;
+    if (!conn || !sql || batch_size <= 0)
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error, "invalid pglite_query_batch arguments");
+        return PGLITE_ERROR;
+    }
+
+    if (!pglite_begin_operation(out_error))
+        return PGLITE_ERROR;
+    if (!pglite_require_runtime_ready(out_error) ||
+        !pglite_conn_is_active(conn))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error, "connection handle is not active");
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    if (pglite_sql_starts_with_copy(sql))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error,
+                         "COPY is not supported in pglite_query_batch");
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    snprintf(cursor, sizeof(cursor), "pglite_batch_%u", ++batch_counter);
+
+    {
+        MemoryContext old = MemoryContextSwitchTo(pglite_api_context());
+        StringInfoData buf;
+
+        initStringInfo(&buf);
+        appendStringInfo(&buf, "DECLARE %s NO SCROLL CURSOR FOR %s",
+                         quote_identifier(cursor), sql);
+        declare_sql = buf.data;
+
+        initStringInfo(&buf);
+        appendStringInfo(&buf, "FETCH FORWARD %d FROM %s",
+                         batch_size, quote_identifier(cursor));
+        fetch_sql = buf.data;
+
+        initStringInfo(&buf);
+        appendStringInfo(&buf, "CLOSE %s", quote_identifier(cursor));
+        close_sql = buf.data;
+        MemoryContextSwitchTo(old);
+    }
+
+    if (pglite_proto_run_query(conn, "BEGIN;", NULL, out_error) !=
+        PGLITE_SUCCESS)
+        goto done;
+
+    if (pglite_batch_command(conn, declare_sql, params, param_count,
+                             out_error) != PGLITE_SUCCESS)
+    {
+        (void) pglite_proto_run_query(conn, "ROLLBACK;", NULL, NULL);
+        goto done;
+    }
+
+    for (;;)
+    {
+        char *proto_error = NULL;
+
+        ctx.rows = 0;
+        pglite_runtime_state = PGLITE_RUNTIME_EXECUTING;
+        int rc = pglite_protocol_query_ex(conn->proto, fetch_sql,
+                                          NULL, NULL,
+                                          pglite_batch_row_cb, &ctx,
+                                          &proto_error);
+        pglite_runtime_state = PGLITE_RUNTIME_READY;
+
+        if (rc != 0)
+        {
+            if (out_error)
+                *out_error = MemoryContextStrdup(pglite_api_context(),
+                                                 proto_error ? proto_error
+                                                             : "pglite_query_batch callback aborted");
+            pglite_protocol_free_error(proto_error);
+            (void) pglite_proto_run_query(conn, "ROLLBACK;", NULL, NULL);
+            goto done;
+        }
+
+        batches++;
+        if (ctx.rows < (int64_t) batch_size)
+            break;
+    }
+
+    if (pglite_batch_command(conn, close_sql, NULL, 0, out_error) !=
+        PGLITE_SUCCESS ||
+        pglite_proto_run_query(conn, "COMMIT;", NULL, out_error) !=
+        PGLITE_SUCCESS)
+    {
+        (void) pglite_proto_run_query(conn, "ROLLBACK;", NULL, NULL);
+        goto done;
+    }
+
+    if (out_batches)
+        *out_batches = batches;
+    pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+    state = PGLITE_SUCCESS;
+
+done:
+    if (declare_sql)
+        pfree(declare_sql);
+    if (fetch_sql)
+        pfree(fetch_sql);
+    if (close_sql)
+        pfree(close_sql);
+    pglite_end_operation();
+    return state;
+}
+
+typedef struct PgliteCopyOutShim
+{
+    pglite_copy_out_callback callback;
+    void *user_data;
+} PgliteCopyOutShim;
+
+static int
+pglite_copy_out_shim(void *arg, const char *data, int32_t len)
+{
+    PgliteCopyOutShim *shim = (PgliteCopyOutShim *) arg;
+
+    if (shim->callback == NULL)
+        return 0;
+    return shim->callback(shim->user_data, data, (size_t) len);
+}
+
+typedef struct PgliteCopyInShim
+{
+    pglite_copy_in_source source;
+    void *user_data;
+} PgliteCopyInShim;
+
+static int
+pglite_copy_in_shim(void *arg, const char **data, int32_t *len)
+{
+    PgliteCopyInShim *shim = (PgliteCopyInShim *) arg;
+    size_t      size = 0;
+    int         rc;
+
+    rc = shim->source(shim->user_data, data, &size);
+    *len = (int32_t) size;
+    return rc;
+}
+
+PGLITE_API pglite_state
+pglite_copy_out(pglite_connection conn, const char *sql,
+                pglite_copy_out_callback callback, void *user_data,
+                char **out_error)
+{
+    PgliteCopyOutShim shim = { .callback = callback, .user_data = user_data };
+    char *proto_error = NULL;
+
+    if (!conn || !sql)
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        return PGLITE_ERROR;
+    }
+    if (out_error)
+        *out_error = NULL;
+
+    if (!pglite_begin_operation(out_error))
+        return PGLITE_ERROR;
+    if (!pglite_require_runtime_ready(out_error) ||
+        !pglite_conn_is_active(conn))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error, "connection handle is not active");
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    if (!pglite_sql_starts_with_copy(sql) ||
+        !pglite_sql_copy_stream_only(sql, true))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error,
+                         "pglite_copy_out requires COPY ... TO STDOUT; "
+                         "server-side files and PROGRAM are not allowed");
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    pglite_runtime_state = PGLITE_RUNTIME_EXECUTING;
+    int rc = pglite_protocol_copy_out(conn->proto, sql,
+                                      pglite_copy_out_shim, &shim,
+                                      &proto_error);
+    pglite_runtime_state = PGLITE_RUNTIME_READY;
+
+    if (rc != 0)
+    {
+        if (out_error)
+            *out_error = MemoryContextStrdup(pglite_api_context(),
+                                             proto_error ? proto_error
+                                                         : "COPY OUT failed");
+        pglite_protocol_free_error(proto_error);
+        pglite_set_result_class(PGLITE_RESULT_OPERATION_ERROR);
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+    pglite_end_operation();
+    return PGLITE_SUCCESS;
+}
+
+PGLITE_API pglite_state
+pglite_copy_in(pglite_connection conn, const char *sql,
+               pglite_copy_in_source source, void *user_data,
+               char **out_error)
+{
+    PgliteCopyInShim shim = { .source = source, .user_data = user_data };
+    char *proto_error = NULL;
+
+    if (!conn || !sql || !source)
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        return PGLITE_ERROR;
+    }
+    if (out_error)
+        *out_error = NULL;
+
+    if (!pglite_begin_operation(out_error))
+        return PGLITE_ERROR;
+    if (!pglite_require_runtime_ready(out_error) ||
+        !pglite_conn_is_active(conn))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error, "connection handle is not active");
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    if (!pglite_sql_starts_with_copy(sql) ||
+        !pglite_sql_copy_stream_only(sql, false))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error,
+                         "pglite_copy_in requires COPY ... FROM STDIN; "
+                         "server-side files and PROGRAM are not allowed");
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    pglite_runtime_state = PGLITE_RUNTIME_EXECUTING;
+    int rc = pglite_protocol_copy_in(conn->proto, sql,
+                                     pglite_copy_in_shim, &shim,
+                                     &proto_error);
+    pglite_runtime_state = PGLITE_RUNTIME_READY;
+
+    if (rc != 0)
+    {
+        if (out_error)
+            *out_error = MemoryContextStrdup(pglite_api_context(),
+                                             proto_error ? proto_error
+                                                         : "COPY IN failed");
+        pglite_protocol_free_error(proto_error);
+        pglite_set_result_class(PGLITE_RESULT_OPERATION_ERROR);
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+    pglite_end_operation();
+    return PGLITE_SUCCESS;
 }
 
 PGLITE_API pglite_state
@@ -1097,17 +2130,16 @@ pglite_prepare(pglite_connection conn, const char *statement_name,
         effective_name = generated_name;
     }
 
+    MemoryContext old_ctx = MemoryContextSwitchTo(pglite_api_context());
     StringInfoData buf;
     initStringInfo(&buf);
 
     appendStringInfo(&buf, "PREPARE %s AS %s",
                      quote_identifier(effective_name),
                      sql);
+    MemoryContextSwitchTo(old_ctx);
 
-    pglite_runtime_state = PGLITE_RUNTIME_EXECUTING;
-    pglite_state state = pglite_run_sql_with_hook(conn, buf.data, NULL, NULL);
-    if (pglite_runtime_state != PGLITE_RUNTIME_BROKEN)
-        pglite_runtime_state = PGLITE_RUNTIME_READY;
+    pglite_state state = pglite_proto_run_query(conn, buf.data, NULL, NULL);
 
     pfree(buf.data);
 
@@ -1123,6 +2155,7 @@ pglite_prepare(pglite_connection conn, const char *statement_name,
     stmt->ctx = pglite_api_context();
     stmt->connection = conn;
     stmt->name = MemoryContextStrdup(stmt->ctx, effective_name);
+    stmt->sql = MemoryContextStrdup(stmt->ctx, sql);
     stmt->generation = conn->generation;
 
     *out_stmt = stmt;
@@ -1131,72 +2164,11 @@ pglite_prepare(pglite_connection conn, const char *statement_name,
     return PGLITE_SUCCESS;
 }
 
-static pglite_state
-pglite_build_execute_sql(pglite_stmt_internal *stmt,
-                         const char *const *params,
-                         size_t param_count,
-                         char **out_sql)
-{
-    pglite_state state = PGLITE_ERROR;
-    MemoryContext tmp_ctx;
-    MemoryContext old_ctx;
-
-    *out_sql = NULL;
-
-    tmp_ctx = AllocSetContextCreate(pglite_api_context(),
-                                    "pglite_execute_sql",
-                                    ALLOCSET_DEFAULT_SIZES);
-    old_ctx = MemoryContextSwitchTo(tmp_ctx);
-
-    PG_TRY();
-    {
-        StringInfoData buf;
-        initStringInfo(&buf);
-
-        appendStringInfo(&buf, "EXECUTE %s", quote_identifier(stmt->name));
-
-        if (param_count > 0)
-        {
-            appendStringInfoChar(&buf, '(');
-            for (size_t i = 0; i < param_count; i++)
-            {
-                if (i > 0)
-                    appendStringInfoString(&buf, ", ");
-                if (!params || !params[i])
-                {
-                    appendStringInfoString(&buf, "NULL");
-                    continue;
-                }
-
-                char *literal = quote_literal_cstr(params[i]);
-                appendStringInfoString(&buf, literal);
-                pfree(literal);
-            }
-            appendStringInfoChar(&buf, ')');
-        }
-
-        *out_sql = MemoryContextStrdup(pglite_api_context(), buf.data);
-        state = PGLITE_SUCCESS;
-    }
-    PG_CATCH();
-    {
-        clear_error();
-        pglite_set_result_class(PGLITE_RESULT_OPERATION_ERROR);
-        state = PGLITE_ERROR;
-    }
-    PG_END_TRY();
-
-    MemoryContextSwitchTo(old_ctx);
-    MemoryContextDelete(tmp_ctx);
-    return state;
-}
-
 PGLITE_API pglite_state
 pglite_execute_prepared(pglite_statement handle, const char *const *params,
                         size_t param_count, pglite_result *out_result)
 {
     pglite_stmt_internal *stmt;
-    char *sql = NULL;
     pglite_state state;
 
     if (out_result)
@@ -1227,14 +2199,9 @@ pglite_execute_prepared(pglite_statement handle, const char *const *params,
         return PGLITE_ERROR;
     }
 
-    if (pglite_build_execute_sql(stmt, params, param_count, &sql) != PGLITE_SUCCESS)
-    {
-        pglite_end_operation();
-        return PGLITE_ERROR;
-    }
-
-    state = pglite_run_sql_boundary_owned(stmt->connection, sql, out_result, NULL);
-    pfree(sql);
+    state = pglite_proto_run_params(stmt->connection, stmt->sql,
+                                    params, param_count,
+                                    out_result, NULL);
     pglite_end_operation();
     return state;
 }
@@ -1254,22 +2221,152 @@ pglite_statement_close(pglite_statement *stmt_ptr)
         stmt->generation == pglite_runtime_generation &&
         pglite_conn_is_active(stmt->connection))
     {
+        MemoryContext old_ctx = MemoryContextSwitchTo(pglite_api_context());
         StringInfoData buf;
         initStringInfo(&buf);
         appendStringInfo(&buf, "DEALLOCATE %s", quote_identifier(stmt->name));
-        pglite_runtime_state = PGLITE_RUNTIME_EXECUTING;
-        pglite_run_sql_with_hook(stmt->connection, buf.data, NULL, NULL);
-        if (pglite_runtime_state != PGLITE_RUNTIME_BROKEN)
-            pglite_runtime_state = PGLITE_RUNTIME_READY;
+        MemoryContextSwitchTo(old_ctx);
+
+        pglite_proto_run_query(stmt->connection, buf.data, NULL, NULL);
         pfree(buf.data);
     }
 
     if (stmt->name)
         pfree(stmt->name);
+    if (stmt->sql)
+        pfree(stmt->sql);
     pfree(stmt);
     *stmt_ptr = NULL;
     pglite_set_result_class(PGLITE_RESULT_SUCCESS);
     pglite_end_operation();
+}
+
+PGLITE_API pglite_state
+pglite_notify_listen(pglite_connection conn, const char *channel,
+                     pglite_notify_callback callback, void *user_data,
+                     char **out_error)
+{
+    char *sql = NULL;
+
+    if (!conn || !channel || channel[0] == '\0')
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error, "invalid notify channel");
+        return PGLITE_ERROR;
+    }
+
+    {
+        MemoryContext old = MemoryContextSwitchTo(pglite_api_context());
+        StringInfoData buf;
+
+        initStringInfo(&buf);
+        appendStringInfo(&buf, "LISTEN %s", quote_identifier(channel));
+        sql = buf.data;
+        MemoryContextSwitchTo(old);
+    }
+
+    pglite_state state = pglite_proto_run_query(conn, sql, NULL, out_error);
+
+    pfree(sql);
+    if (state == PGLITE_SUCCESS)
+    {
+        conn->notify_callback = callback;
+        conn->notify_user_data = user_data;
+    }
+    return state;
+}
+
+PGLITE_API pglite_state
+pglite_notify_unlisten(pglite_connection conn, const char *channel,
+                       char **out_error)
+{
+    char *sql = NULL;
+
+    if (!conn || !channel || channel[0] == '\0')
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error, "invalid notify channel");
+        return PGLITE_ERROR;
+    }
+
+    {
+        MemoryContext old = MemoryContextSwitchTo(pglite_api_context());
+        StringInfoData buf;
+
+        initStringInfo(&buf);
+        appendStringInfo(&buf, "UNLISTEN %s", quote_identifier(channel));
+        sql = buf.data;
+        MemoryContextSwitchTo(old);
+    }
+
+    pglite_state state = pglite_proto_run_query(conn, sql, NULL, out_error);
+
+    pfree(sql);
+    if (state == PGLITE_SUCCESS)
+    {
+        conn->notify_callback = NULL;
+        conn->notify_user_data = NULL;
+    }
+    return state;
+}
+
+PGLITE_API int
+pglite_notify_poll(pglite_connection conn, pglite_notify_callback callback,
+                   void *user_data)
+{
+    int         delivered = 0;
+    char       *channel = NULL;
+    char       *payload = NULL;
+
+    if (conn == NULL || conn->proto == NULL)
+        return 0;
+
+    while (pglite_protocol_notify_poll(conn->proto, &channel, &payload))
+    {
+        if (callback != NULL)
+            callback(user_data, channel, payload);
+        delivered++;
+        free(channel);
+        free(payload);
+        channel = NULL;
+        payload = NULL;
+    }
+    return delivered;
+}
+
+PGLITE_API pglite_state
+pglite_cancel(pglite_connection conn)
+{
+    /*
+     * Deliberately no pglite_begin_operation(): cancel must be callable from
+     * another host thread while a query is in flight.
+     */
+    if (conn == NULL || !pglite_conn_is_active(conn) || conn->proto == NULL)
+        return PGLITE_ERROR;
+
+    /*
+     * A cancel request only makes sense while a query is in flight.  Without
+     * this check an idle cancel would poison the next query.
+     */
+    if (__atomic_load_n(&pglite_operation_in_flight, __ATOMIC_ACQUIRE) == 0)
+        return PGLITE_ERROR;
+
+    __atomic_store_n(&conn->cancel_requested, true, __ATOMIC_RELEASE);
+
+    if (pgl_native_embedded_cancel() != 0)
+    {
+        __atomic_store_n(&conn->cancel_requested, false, __ATOMIC_RELEASE);
+        return PGLITE_ERROR;
+    }
+    return PGLITE_SUCCESS;
+}
+
+PGLITE_API const char *
+pglite_engine_name(void)
+{
+    if (pglite_resident_proto != NULL)
+        return "protocol";
+    return "single-user";
 }
 
 PGLITE_API pglite_state
@@ -1431,6 +2528,375 @@ pglite_result_error_message(pglite_result handle)
 {
     pglite_result_internal *result = (pglite_result_internal *) handle;
     return result ? result->error_message : NULL;
+}
+
+PGLITE_API pglite_state
+pglite_shutdown(pglite_database *db_ptr)
+{
+    if (!pglite_begin_operation(NULL))
+        return PGLITE_ERROR;
+
+    if (pglite_runtime_state != PGLITE_RUNTIME_READY &&
+        pglite_runtime_state != PGLITE_RUNTIME_BROKEN &&
+        pglite_runtime_state != PGLITE_RUNTIME_CLOSED)
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    pglite_active_conn = NULL;
+    pglite_active_db = NULL;
+
+    /* Stop the resident backend: Terminate -> checkpoint -> join thread. */
+    if (pglite_resident_proto != NULL)
+        (void) pglite_protocol_close(&pglite_resident_proto);
+
+    pglite_root_lock_release();
+    pglite_terminal_closed = true;
+    pglite_runtime_state = PGLITE_RUNTIME_CLOSED;
+
+    if (db_ptr != NULL && *db_ptr != NULL)
+    {
+        pglite_db_internal *db = *db_ptr;
+
+        if (db->prefix)
+            pfree(db->prefix);
+        if (db->pgdata)
+            pfree(db->pgdata);
+        if (db->default_dbname)
+            pfree(db->default_dbname);
+        if (db->default_username)
+            pfree(db->default_username);
+        pfree(db);
+        *db_ptr = NULL;
+    }
+
+    pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+    pglite_end_operation();
+    return PGLITE_SUCCESS;
+}
+
+PGLITE_API pglite_state
+pglite_wire_start(pglite_connection conn, const char *socket_path,
+                  char **out_error)
+{
+    struct sockaddr_un addr;
+    int fd;
+
+    if (out_error)
+        *out_error = NULL;
+    if (!conn || !socket_path || socket_path[0] == '\0' ||
+        strlen(socket_path) >= sizeof(addr.sun_path))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error, "invalid wire socket path");
+        return PGLITE_ERROR;
+    }
+    if (!pglite_conn_is_active(conn) || conn->proto == NULL ||
+        conn->wire_fd >= 0)
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error, "wire mode already active or connection invalid");
+        return PGLITE_ERROR;
+    }
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", socket_path);
+    unlink(socket_path);
+
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+    {
+        pglite_set_error(out_error, "wire socket() failed");
+        return PGLITE_ERROR;
+    }
+    if (bind(fd, (struct sockaddr *) &addr, sizeof(addr)) != 0 ||
+        listen(fd, 1) != 0)
+    {
+        close(fd);
+        unlink(socket_path);
+        pglite_set_error(out_error, "wire bind/listen failed");
+        return PGLITE_ERROR;
+    }
+
+    if (pgl_native_wire_start(fd) != 0)
+    {
+        close(fd);
+        unlink(socket_path);
+        pglite_set_error(out_error, "wire start failed");
+        return PGLITE_ERROR;
+    }
+
+    conn->wire_fd = fd;
+    snprintf(conn->wire_path, sizeof(conn->wire_path), "%s", socket_path);
+    pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+    return PGLITE_SUCCESS;
+}
+
+PGLITE_API void
+pglite_wire_stop(pglite_connection conn)
+{
+    if (!conn || conn->wire_fd < 0)
+        return;
+    (void) pgl_native_wire_stop();
+    close(conn->wire_fd);
+    unlink(conn->wire_path);
+    conn->wire_fd = -1;
+}
+
+PGLITE_API const char *
+pglite_error_sqlstate(pglite_connection conn)
+{
+    return (conn && conn->err_sqlstate) ? conn->err_sqlstate : NULL;
+}
+
+PGLITE_API const char *
+pglite_error_message(pglite_connection conn)
+{
+    return (conn && conn->err_message) ? conn->err_message : NULL;
+}
+
+PGLITE_API const char *
+pglite_error_detail(pglite_connection conn)
+{
+    return (conn && conn->err_detail) ? conn->err_detail : NULL;
+}
+
+PGLITE_API const char *
+pglite_error_hint(pglite_connection conn)
+{
+    return (conn && conn->err_hint) ? conn->err_hint : NULL;
+}
+
+PGLITE_API int32_t
+pglite_error_position(pglite_connection conn)
+{
+    return conn ? conn->err_position : 0;
+}
+
+PGLITE_API int32_t
+pglite_value_length(pglite_result result, int32_t column_index, int64_t row_index)
+{
+    pglite_result_internal *r = result;
+    int64_t idx;
+
+    if (r == NULL || column_index < 0 || column_index >= r->column_count ||
+        row_index < 0 || row_index >= r->row_count)
+        return -1;
+    idx = row_index * r->column_count + column_index;
+    if (r->is_null[idx])
+        return -1;
+    return (int32_t) r->lengths[idx];
+}
+
+PGLITE_API const void *
+pglite_value_bytes(pglite_result result, int32_t column_index, int64_t row_index)
+{
+    pglite_result_internal *r = result;
+    int64_t idx;
+
+    if (r == NULL || column_index < 0 || column_index >= r->column_count ||
+        row_index < 0 || row_index >= r->row_count)
+        return NULL;
+    idx = row_index * r->column_count + column_index;
+    return r->values[idx];
+}
+
+PGLITE_API int16_t
+pglite_result_column_format(pglite_result result, int32_t column_index)
+{
+    pglite_result_internal *r = result;
+
+    if (r == NULL || column_index < 0 || column_index >= r->column_count ||
+        r->columns == NULL)
+        return 0;
+    return r->columns[column_index].format_code;
+}
+
+PGLITE_API pglite_state
+pglite_query_ex2(pglite_connection conn, const char *sql, int result_format,
+                 pglite_result *out_result, char **out_error)
+{
+    if (result_format == 0)
+        return pglite_query_ex(conn, sql, out_result, out_error);
+
+    if (out_result)
+        *out_result = NULL;
+    if (out_error)
+        *out_error = NULL;
+    if (!conn || !sql)
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        return PGLITE_ERROR;
+    }
+    if (!pglite_begin_operation(out_error))
+        return PGLITE_ERROR;
+    if (!pglite_require_runtime_ready(out_error) ||
+        !pglite_conn_is_active(conn))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error, "connection handle is not active");
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+    if (pglite_sql_starts_with_copy(sql))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_set_error(out_error,
+                         "COPY is not supported in the result API; use pglite_copy_out/in");
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    pglite_conn_clear_error_fields(conn);
+    __atomic_store_n(&conn->cancel_requested, false, __ATOMIC_RELEASE);
+
+    {
+        MemoryContext ctx = AllocSetContextCreate(pglite_api_context(),
+                                                  "pglite_result",
+                                                  ALLOCSET_DEFAULT_SIZES);
+        pglite_result_internal *result = (pglite_result_internal *)
+            MemoryContextAllocZero(ctx, sizeof(pglite_result_internal));
+        char *proto_error = NULL;
+
+        result->ctx = ctx;
+        pglite_runtime_state = PGLITE_RUNTIME_EXECUTING;
+        int rc = pglite_protocol_exec_params(conn->proto, sql,
+                                             NULL, 0,
+                                             (int16_t) (result_format ? 1 : 0),
+                                             pglite_proto_columns_cb, result,
+                                             pglite_proto_row_cb, result,
+                                             &proto_error);
+        pglite_runtime_state = PGLITE_RUNTIME_READY;
+        if (rc != 0)
+        {
+            pglite_state fail = pglite_proto_fail(conn, proto_error, out_error,
+                                                  "pglite error");
+
+            MemoryContextDelete(ctx);
+            if (pglite_runtime_state != PGLITE_RUNTIME_BROKEN)
+                pglite_runtime_state = PGLITE_RUNTIME_READY;
+            pglite_end_operation();
+            return fail;
+        }
+
+        const char *tag = pglite_protocol_command_tag(conn->proto);
+        if (tag != NULL && tag[0] != '\0')
+        {
+            MemoryContext old = MemoryContextSwitchTo(ctx);
+
+            result->command_tag = pstrdup(tag);
+            MemoryContextSwitchTo(old);
+        }
+        *out_result = result;
+    }
+
+    pglite_notify_drain(conn);
+    pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+    pglite_end_operation();
+    return PGLITE_SUCCESS;
+}
+
+PGLITE_API pglite_state
+pglite_execute_prepared_params(pglite_statement handle,
+                               const pglite_param *params, size_t param_count,
+                               int result_format, pglite_result *out_result)
+{
+    pglite_stmt_internal *stmt;
+    pglite_state state;
+    pglite_protocol_param *pp = NULL;
+
+    if (out_result)
+        *out_result = NULL;
+    if (!handle || (param_count > 0 && params == NULL))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        return PGLITE_ERROR;
+    }
+    if (!pglite_begin_operation(NULL))
+        return PGLITE_ERROR;
+    if (!pglite_require_runtime_ready(NULL))
+    {
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    stmt = (pglite_stmt_internal *) handle;
+    if (!stmt->connection ||
+        stmt->generation != pglite_runtime_generation ||
+        !pglite_conn_is_active(stmt->connection))
+    {
+        pglite_set_result_class(PGLITE_RESULT_API_MISUSE);
+        pglite_end_operation();
+        return PGLITE_ERROR;
+    }
+
+    if (param_count > 0)
+    {
+        MemoryContext old = MemoryContextSwitchTo(pglite_api_context());
+
+        pp = (pglite_protocol_param *)
+            palloc0(sizeof(pglite_protocol_param) * param_count);
+        for (size_t i = 0; i < param_count; i++)
+        {
+            pp[i].value = (const char *) params[i].value;
+            pp[i].len = (int32_t) params[i].len;
+            pp[i].format = params[i].format;
+            pp[i].oid = params[i].type_oid;
+        }
+        MemoryContextSwitchTo(old);
+    }
+
+    {
+        pglite_connection conn = stmt->connection;
+        MemoryContext ctx = AllocSetContextCreate(pglite_api_context(),
+                                                  "pglite_result",
+                                                  ALLOCSET_DEFAULT_SIZES);
+        pglite_result_internal *result = (pglite_result_internal *)
+            MemoryContextAllocZero(ctx, sizeof(pglite_result_internal));
+        char *proto_error = NULL;
+
+        result->ctx = ctx;
+        pglite_conn_clear_error_fields(conn);
+        pglite_runtime_state = PGLITE_RUNTIME_EXECUTING;
+        int rc = pglite_protocol_exec_params(conn->proto, stmt->sql,
+                                             pp, (int32_t) param_count,
+                                             (int16_t) (result_format ? 1 : 0),
+                                             pglite_proto_columns_cb, result,
+                                             pglite_proto_row_cb, result,
+                                             &proto_error);
+        if (pp)
+            pfree(pp);
+        pglite_runtime_state = PGLITE_RUNTIME_READY;
+        if (rc != 0)
+        {
+            pglite_state fail = pglite_proto_fail(conn, proto_error, NULL,
+                                                  "pglite error");
+
+            MemoryContextDelete(ctx);
+            if (pglite_runtime_state != PGLITE_RUNTIME_BROKEN)
+                pglite_runtime_state = PGLITE_RUNTIME_READY;
+            pglite_end_operation();
+            return fail;
+        }
+
+        const char *tag = pglite_protocol_command_tag(conn->proto);
+        if (tag != NULL && tag[0] != '\0')
+        {
+            MemoryContext old = MemoryContextSwitchTo(ctx);
+
+            result->command_tag = pstrdup(tag);
+            MemoryContextSwitchTo(old);
+        }
+        *out_result = result;
+    }
+
+    pglite_notify_drain(stmt->connection);
+    pglite_set_result_class(PGLITE_RESULT_SUCCESS);
+    pglite_end_operation();
+    return PGLITE_SUCCESS;
 }
 
 PGLITE_API void

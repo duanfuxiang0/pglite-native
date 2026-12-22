@@ -352,8 +352,19 @@ verify_dictoptions(Oid tmplId, List *dictoptions)
 	 * that can't be translated into template1's encoding).  We want to create
 	 * them anyway, since they might be usable later in other databases.
 	 */
+#if defined(PGLITE_NATIVE_BUILD)
+	/*
+	 * The embedded backend runs with IsUnderPostmaster=false but is a normal
+	 * runtime backend; only the initdb single-feed needs this skip (it is
+	 * the case the hack exists for: prefab dictionaries that may not be
+	 * usable in template1's encoding).
+	 */
+	if (!IsUnderPostmaster && pgl_native_initdb_feed_mode)
+		return;
+#else
 	if (!IsUnderPostmaster)
 		return;
+#endif
 
 	tup = SearchSysCache1(TSTEMPLATEOID, ObjectIdGetDatum(tmplId));
 	if (!HeapTupleIsValid(tup)) /* should not happen */

@@ -4122,7 +4122,7 @@ process_postgres_switches(int argc, char *argv[], GucContext ctx,
 #endif
 }
 
-#if !defined(PGL_MAIN)
+#if !defined(PGL_MAIN) || defined(PGLITE_EMBEDDED_PROTOCOL)
 /*
  * PostgresSingleUserMain
  *     Entry point for single user mode. argc/argv are the command line
@@ -5000,7 +5000,17 @@ PostgresMain(const char *dbname, const char *username)
 				 * it will fail to be called during other backend-shutdown
 				 * scenarios.
 				 */
+#if defined(PGLITE_EMBEDDED_PROTOCOL)
+				/*
+				 * The embedded backend lives on a host-owned thread.  Return
+				 * to pgl_embedded_backend_main() so it can flush/checkpoint
+				 * and release shared memory without running the full
+				 * proc_exit callback chain (which is unsafe after bootstrap).
+				 */
+				return;
+#else
 				proc_exit(0);
+#endif
 
 			case PqMsg_CopyData:
 			case PqMsg_CopyDone:
@@ -5021,7 +5031,7 @@ PostgresMain(const char *dbname, const char *username)
 		}
 	}							/* end of input-reading loop */
 }
-#endif /* PGL_MAIN */
+#endif /* PGL_MAIN || PGLITE_EMBEDDED_PROTOCOL */
 /*
  * Throw an error if we're a WAL sender process.
  *

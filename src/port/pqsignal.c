@@ -99,6 +99,7 @@ wrapper_handler(SIGNAL_ARGS)
 	Assert(MyProcPid);
 	Assert(MyProcPid != PostmasterPid || !IsUnderPostmaster);
 
+
 	if (unlikely(MyProcPid != (int) getpid()))
 	{
 		pqsignal(postgres_signal_arg, SIG_DFL);

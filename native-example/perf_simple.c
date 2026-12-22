@@ -1,109 +1,152 @@
+/*
+ * perf_simple.c - small, honest baseline benchmark for libpglite.
+ *
+ * Unlike the earlier version, this program:
+ *   - uses valid SQL (generate_series needs an alias for the id column),
+ *   - checks every pglite_* return value and prints errors,
+ *   - takes the dist directory from PGLITE_NATIVE_DIST / test helpers,
+ *   - has no hard-coded /home/... paths.
+ */
+
 #define _GNU_SOURCE
-#include <pglite.h>
+
+#include "test_util.h"
+
 #include <inttypes.h>
+#include <pglite.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
-#define PATH_MAX 4096
-
-static double get_time_ms(void)
+static double
+now_ms(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double) ts.tv_sec * 1000.0 + (double) ts.tv_nsec / 1000000.0;
 }
 
-int main(void)
+static void
+fail_sql(const char *what, pglite_state state, const char *error)
 {
-    const char *prefix = "/tmp/pglite-perf-test2";
-    const char *dist_dir = "/home/ubuntu/pglite/postgres-pglite/dist";
+	if (state == PGLITE_SUCCESS)
+		return;
 
-    printf("=== PGLite-Native 性能测试 ===\n");
+	fprintf(stderr, "FAIL: %s: %s\n", what, error ? error : "(no error message)");
+	exit(EXIT_FAILURE);
+}
 
-    char cmd[PATH_MAX * 4];
-    snprintf(cmd, sizeof(cmd),
-             "rm -rf \"%s\" && mkdir -p \"%s\" && cp -R \"%s/.\" \"%s/\" && echo postgres > \"%s/password\"",
-             prefix, prefix, dist_dir, prefix, prefix);
-    (void)system(cmd);
+int
+main(void)
+{
+	char prefix[PATH_MAX];
+	pglite_database db = NULL;
+	pglite_connection conn = NULL;
+	pglite_result result = NULL;
+	char *error = NULL;
+	double t0;
+	double t1;
 
-    pglite_database db = NULL;
-    pglite_connection conn = NULL;
+	if (tu_ensure_dynshmem_dir() != 0)
+		tu_die("cannot create /tmp/pglite dynshmem dir");
+	if (tu_make_temp_prefix(prefix, sizeof(prefix), "perf") != 0)
+		tu_die("mkdtemp failed");
+	if (tu_prepare_prefix(prefix, tu_dist_dir()) != 0)
+		tu_die("cannot prepare dist copy");
 
-    double start_total = get_time_ms();
+	printf("=== pglite-native baseline benchmark ===\n");
+	printf("prefix: %s\n\n", prefix);
 
-    if (pglite_open(prefix, &db) != PGLITE_SUCCESS)
-    {
-        fprintf(stderr, "pglite_open failed\n");
-        return EXIT_FAILURE;
-    }
-    printf("✓ pglite_open 完成\n");
+	t0 = now_ms();
+	fail_sql("pglite_open",
+			 pglite_open(prefix, &db), error);
+	t1 = now_ms();
+	printf("open (initdb when needed): %8.2f ms\n", t1 - t0);
 
-    if (pglite_connect(db, &conn) != PGLITE_SUCCESS)
-    {
-        fprintf(stderr, "pglite_connect failed\n");
-        pglite_close(&db);
-        return EXIT_FAILURE;
-    }
-    printf("✓ pglite_connect 完成\n");
+	t0 = now_ms();
+	fail_sql("pglite_connect",
+			 pglite_connect(db, &conn), error);
+	t1 = now_ms();
+	printf("connect:                  %8.2f ms\n\n", t1 - t0);
 
-    double setup_end = get_time_ms();
-    printf("\n启动耗时: %.2f ms\n\n", setup_end - start_total);
+	fail_sql("create table",
+			 pglite_exec(conn,
+						 "CREATE TABLE bench(id int, v text);",
+						 NULL, NULL, &error),
+			 error);
 
-    int sizes[] = {100, 1000, 10000, 50000};
-    int num_sizes = sizeof(sizes) / sizeof(sizes[0]);
-    double t1, t2;
+	t0 = now_ms();
+	for (int i = 0; i < 1000; i++)
+	{
+		char sql[128];
 
-    for (int i = 0; i < num_sizes; i++)
-    {
-        int n = sizes[i];
+		snprintf(sql, sizeof(sql),
+				 "INSERT INTO bench VALUES (%d, 'value-%d');", i, i);
+		fail_sql("single-row insert",
+				 pglite_exec(conn, sql, NULL, NULL, &error), error);
+	}
+	t1 = now_ms();
+	printf("1000 single-row INSERT:   %8.2f ms  (%.3f ms/op)\n",
+		   t1 - t0, (t1 - t0) / 1000.0);
 
-        t1 = get_time_ms();
-        char sql[512];
-        snprintf(sql, sizeof(sql), "DROP TABLE IF EXISTS t%d; CREATE TABLE t%d(id INT, name TEXT);", n, n);
-        pglite_exec(conn, sql, NULL, NULL, NULL);
+	fail_sql("bulk insert",
+			 pglite_exec(conn,
+						 "INSERT INTO bench "
+						 "SELECT g, 'value-' || g "
+						 "FROM generate_series(1, 100000) AS g;",
+						 NULL, NULL, &error),
+			 error);
 
-        snprintf(sql, sizeof(sql), "INSERT INTO t%d SELECT id, 'value-' || id FROM generate_series(1, %d);", n, n);
-        pglite_exec(conn, sql, NULL, NULL, NULL);
-        t2 = get_time_ms();
+	t0 = now_ms();
+	fail_sql("aggregate",
+			 pglite_query_ex(conn,
+							 "SELECT count(*), max(id), min(id) FROM bench;",
+							 &result, &error),
+			 error);
+	t1 = now_ms();
+	if (!result ||
+		pglite_result_row_count(result) != 1 ||
+		pglite_value_is_null(result, 0, 0))
+	{
+		fprintf(stderr, "FAIL: aggregate returned no usable row\n");
+		return EXIT_FAILURE;
+	}
+	printf("aggregate over 101k rows: %8.2f ms  (count=%s)\n",
+		   t1 - t0, pglite_value_text(result, 0, 0));
+	pglite_destroy_result(&result);
 
-        double insert_time = t2 - t1;
-        printf("[%4d 行] 插入: %6.2f ms  (%8.2f 行/秒)\n", n, insert_time, (n * 1000.0) / insert_time);
+	t0 = now_ms();
+	for (int i = 0; i < 1000; i++)
+	{
+		fail_sql("query SELECT 1",
+				 pglite_query_ex(conn, "SELECT 1;", &result, &error), error);
+		pglite_destroy_result(&result);
+	}
+	t1 = now_ms();
+	printf("1000 SELECT 1 (query):    %8.2f ms  (%.3f ms/op)\n",
+		   t1 - t0, (t1 - t0) / 1000.0);
 
-        t1 = get_time_ms();
-        snprintf(sql, sizeof(sql), "SELECT COUNT(*), MAX(id), MIN(id) FROM t%d;", n);
-        pglite_result r = NULL;
-        pglite_query(conn, sql, &r);
-        t2 = get_time_ms();
+	t0 = now_ms();
+	fail_sql("100k result",
+			 pglite_query_ex(conn,
+							 "SELECT g, repeat('x', 100) "
+							 "FROM generate_series(1, 100000) AS g;",
+							 &result, &error),
+			 error);
+	t1 = now_ms();
+	if (!result || pglite_result_row_count(result) != 100000)
+	{
+		fprintf(stderr, "FAIL: 100k result row count: %lld\n",
+				result ? (long long) pglite_result_row_count(result) : -1LL);
+		return EXIT_FAILURE;
+	}
+	printf("100k x 2 columns result:  %8.2f ms\n", t1 - t0);
+	pglite_destroy_result(&result);
 
-        if (r)
-        {
-            printf("         COUNT=%s, MAX=%s, MIN=%s\n",
-                   pglite_value_text(r, 0, 0),
-                   pglite_value_text(r, 1, 0),
-                   pglite_value_text(r, 2, 0));
-            pglite_destroy_result(&r);
-        }
+	pglite_disconnect(&conn);
+	pglite_close(&db);
 
-        double agg_time = t2 - t1;
-        printf("         聚合: %6.2f ms\n\n", agg_time);
-    }
-
-    t1 = get_time_ms();
-    for (int i = 0; i < 1000; i++)
-    {
-        pglite_exec(conn, "SELECT 1;", NULL, NULL, NULL);
-    }
-    t2 = get_time_ms();
-
-    printf("[1000 次简单查询] 总耗时: %.2f ms  平均: %.4f ms/次\n", t2 - t1, (t2 - t1) / 1000.0);
-
-    double end_total = get_time_ms();
-    printf("\n总耗时: %.2f ms (%.2f 秒)\n", end_total - start_total, (end_total - start_total) / 1000.0);
-
-    pglite_disconnect(&conn);
-    pglite_close(&db);
-
-    return 0;
+	return EXIT_SUCCESS;
 }

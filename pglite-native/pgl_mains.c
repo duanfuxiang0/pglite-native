@@ -1,8 +1,13 @@
 #include <setjmp.h>
 
-#ifdef PGLITE_NATIVE_BUILD
-#include "pglite/result_hook.h"
-#endif
+/* Defined in postinit.c so both the postgres binary and libpglite.so link. */
+extern bool pgl_native_initdb_feed_mode;
+
+void
+pgl_native_set_initdb_feed_mode(bool enabled)
+{
+	pgl_native_initdb_feed_mode = enabled;
+}
 
 volatile int sf_connected = 0;
 FILE * single_mode_feed = NULL;
@@ -20,18 +25,12 @@ void pgl_shutdown() {
     proc_exit(66);
 }
 
-#if FIXME
-extern bool startswith(const char *str, const char *prefix);
-#endif
-
 static int
 pgl_process_sql_stream(FILE *stream) {
 	int			firstchar = 0;
 	int			c = 0;				/* character read from getc() */
 	StringInfoData input_message;
 	StringInfoData *inBuf;
-    int sql_line = 1;
-    bool sql_skip = false;
 	/*
 	 * At top of loop, reset extended-query-message flag, so that any
 	 * errors encountered in "idle" state don't provoke skip.
@@ -54,8 +53,7 @@ pgl_process_sql_stream(FILE *stream) {
 	    while ((c = getc(stream)) != EOF) {
 		    if (c == '\n')
 		    {
-                sql_line++;
-			    if (UseSemiNewlineNewline)
+        			    if (UseSemiNewlineNewline)
 			    {
 				    /*
 				        * In -j mode, semicolon followed by two newlines ends the
@@ -103,24 +101,50 @@ pgl_process_sql_stream(FILE *stream) {
         /* Add '\0' to make it look the same as message case. */
         appendStringInfoChar(inBuf, (char) '\0');
         firstchar = 'Q';
-#if FIXME
-#warning "FIXME: REVOKE ALL ON pg_largeobject FROM PUBLIC;"
-#warning "FIXME: REVOKE CREATE,TEMPORARY ON DATABASE template1 FROM public;"
-    sql_skip |= startswith(inBuf->data , "REVOKE ALL ON pg_largeobject FROM PUBLIC;");
-    sql_skip |= startswith(inBuf->data , "REVOKE CREATE,TEMPORARY ON DATABASE template1 FROM public;");
-    if (sql_skip) {
-        fprintf(stdout, "# 106: SKIPPED: %d: %s\n", sql_line, inBuf->data);
-        sql_skip = false;
-        continue;
-    } else {
-        // fprintf(stderr, "%d: %s\n", sql_line, inBuf->data);
-    }
-#endif
-// ???
+
+        /*
+         * Do not skip any initdb statements.  Earlier versions dropped the
+         * two REVOKE statements below, which left template1/large objects
+         * with stock-default public privileges.  They must run.
+         */
+
 	        if (ignore_till_sync && firstchar != EOF)
 	            continue;
 
+	        /*
+	         * The embedded single-user loop does not go through PostgresMain's
+	         * per-message snapshot invalidation.  Drop a cached catalog
+	         * snapshot between statements, otherwise a later REVOKE can see a
+	         * stale pg_class tuple updated by an earlier statement and fail
+	         * with "tuple concurrently updated".
+	         */
+	        InvalidateCatalogSnapshotConditionally();
+	        AcceptInvalidationMessages();
+	        if (pgl_native_initdb_feed_mode)
+	            InvalidateSystemCaches();
+
+	        /*
+	         * The initdb feed needs normal catalog transaction behavior for
+	         * its privilege statements, but pg_stop_making_pinned_objects()
+	         * must run with IsPostmasterEnvironment=false (SetNextObjectId
+	         * rejects it otherwise).
+	         */
+	        bool saved_pme = IsPostmasterEnvironment;
+	        if (pgl_native_initdb_feed_mode &&
+	            strstr(inBuf->data, "pg_stop_making_pinned_objects") != NULL)
+	            IsPostmasterEnvironment = false;
+
 	        #include "pg_proto.c"
+
+	        IsPostmasterEnvironment = saved_pme;
+	        /*
+	         * Keep the ambient value: stock initdb runs the WHOLE post-bootstrap feed
+	         * with IsPostmasterEnvironment=false.  pg_stop_making_pinned_objects()
+	         * only advances the OID counter to FirstUnpinnedObjectId; later
+	         * statements (system_views.sql!) must still allocate from the reserved
+	         * initdb OID range.  Setting PME=true here made every later allocation
+	         * jump to FirstNormalObjectId, giving all system views user-range OIDs.
+	         */
 	    }
     PDEBUG("# 115: interactive_file: end");
     return 0;
@@ -257,8 +281,15 @@ pgl_run_single_user_session_internal(int single_argc, char *single_argv[],
 			/*
 			 * initdb/bootstrap leaves the process in a quasi-standalone state.
 			 * Mirror pgl_backend() post-init flags before serving SQL.
+			 *
+			 * The post-bootstrap single-user feed (from_default_pipe) must
+			 * keep IsPostmasterEnvironment=false: it calls
+			 * pg_stop_making_pinned_objects(), and SetNextObjectId() rejects
+			 * that call when IsPostmasterEnvironment is true.  pgl_backend()
+			 * flips the flag after the feed has been consumed.
 			 */
-			IsPostmasterEnvironment = true;
+			if (!from_default_pipe && !pgl_native_initdb_feed_mode)
+				IsPostmasterEnvironment = true;
 			IgnoreSystemIndexes = true;
 			if (IsBootstrapProcessingMode() || IsInitProcessingMode())
 				SetProcessingMode(NormalProcessing);
@@ -354,6 +385,14 @@ pgl_run_single_user_session_internal(int single_argc, char *single_argv[],
 
 		SetProcessingMode(NormalProcessing);
 
+		/*
+		 * A runtime backend needs normal OID allocation and normal catalog
+		 * behavior.  The initdb single-user feed may not set this: it calls
+		 * pg_stop_making_pinned_objects(), which requires the opposite.
+		 */
+		if (!pgl_native_initdb_feed_mode)
+			IsPostmasterEnvironment = true;
+
 		BeginReportingGUCOptions();
 
 		if (IsUnderPostmaster && Log_disconnections)
@@ -398,19 +437,7 @@ pgl_run_single_user_session_internal(int single_argc, char *single_argv[],
 		MemoryContextSwitchTo(TopMemoryContext);
 
 #define INITDB_SINGLE
-#ifdef PGLITE_NATIVE_BUILD
-        /*
-         * When the native C API installs a protocol hook, it wraps query
-         * execution in a PG_TRY/PG_CATCH. In that mode we must *not* swallow
-         * ERRORs here, otherwise the C API cannot detect failures.
-         */
-        if (!pglite_proto_hook_active())
-        {
 #include "pgl_sjlj.c"
-        }
-#else
-#include "pgl_sjlj.c"
-#endif
 #undef INITDB_SINGLE
 
 			single_session_initialized = true;
@@ -433,6 +460,13 @@ pgl_run_single_user_session_internal(int single_argc, char *single_argv[],
 
 	PG_TRY();
 	{
+		/*
+		 * The embedded feed uses the single-user -j framing: a statement
+		 * ends at ";" followed by a blank line.  The fast path above skips
+		 * process_postgres_switches(), so set the flag explicitly; otherwise
+		 * multi-line initdb comments are split at every newline.
+		 */
+		UseSemiNewlineNewline = true;
 		single_mode_feed = feed;
 		pgl_process_sql_stream(feed);
 		allowSystemTableMods = prev_allow_system_table_mods;

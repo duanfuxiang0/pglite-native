@@ -381,7 +381,12 @@ secure_raw_write(Port *port, const void *ptr, size_t len)
 #ifdef WIN32
 	pgwin32_noblock = true;
 #endif
+#if defined(PGLITE_NATIVE_BUILD)
+	/* The embedded host owns SIGPIPE; never raise it from backend writes. */
+	n = send(port->sock, ptr, len, MSG_NOSIGNAL);
+#else
 	n = send(port->sock, ptr, len, 0);
+#endif
 #ifdef WIN32
 	pgwin32_noblock = false;
 #endif

@@ -28,6 +28,12 @@ DIST_DIR="$SCRIPT_DIR/dist"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 PGLITE_BASE_CFLAGS="-D__PGLITE__ -DPGLITE_NATIVE_BUILD"
 
+if [ "${SANITIZE:-}" = true ]; then
+    PGLITE_BASE_CFLAGS="$PGLITE_BASE_CFLAGS -fsanitize=address,undefined -fno-omit-frame-pointer"
+    export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0,abort_on_error=1}"
+    export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1,print_stacktrace=1}"
+fi
+
 if [ "${DEBUG:-}" = true ]; then
     PGLITE_CFLAGS="$PGLITE_BASE_CFLAGS -g -gsource-map --no-wasm-opt"
 else
@@ -161,6 +167,7 @@ do_backend() {
         "src/interfaces"
         "src/backend/replication/libpqwalreceiver"
         "src/backend/replication/pgoutput"
+        "src/pl/plpgsql/src"
     )
 
     for comp in "${COMPONENTS[@]}"; do
@@ -216,6 +223,299 @@ do_pglite_so() {
         die "pglite.so not found at $DIST_DIR/lib/pglite.so"
     fi
 
+    # ── initdb helper ──────────────────────────────────────────────────
+    # Bootstrap and the post-bootstrap single-user feed must run in separate
+    # processes.  This tiny helper re-execs itself for the second phase.
+    info "building initdb helper..."
+    mkdir -p "$DIST_DIR/bin"
+    local HELPER_SAN=""
+    if [ "${SANITIZE:-}" = true ]; then
+        HELPER_SAN="-fsanitize=address,undefined -fno-omit-frame-pointer"
+    fi
+    "${CC:-gcc}" -O2 -g $HELPER_SAN \
+        -I"$SCRIPT_DIR/pglite/includes" \
+        -o "$DIST_DIR/bin/pglite-initdb" \
+        "$SCRIPT_DIR/pglite-native/pglite_initdb_tool.c" \
+        "$DIST_DIR/lib/pglite.so" \
+        -Wl,-rpath,'$ORIGIN/../lib'
+    ok "pglite-initdb installed -> $DIST_DIR/bin/pglite-initdb"
+
+    info "building psql + libpq..."
+    make PORTNAME=emscripten -C src/interfaces/libpq all -j"$JOBS" >/dev/null 2>&1 \
+        || die "libpq build failed"
+    rm -f src/bin/psql/psql
+    make PORTNAME=emscripten -C src/bin/psql all -j"$JOBS" \
+        LDFLAGS_EX="-Wl,-rpath,'\$\$ORIGIN/../lib'" >/dev/null 2>&1 \
+        || die "psql build failed"
+    cp src/interfaces/libpq/libpq.so "$DIST_DIR/lib/"
+    ln -sf libpq.so "$DIST_DIR/lib/libpq.so.5"
+    cp src/bin/psql/psql "$DIST_DIR/bin/"
+    "${STRIP:-strip}" "$DIST_DIR/bin/psql" 2>/dev/null || true
+    ok "psql installed        -> $DIST_DIR/bin/psql"
+
+    info "building wire server tool..."
+    "${CC:-gcc}" -O2 -g $HELPER_SAN \
+        -I"$SCRIPT_DIR/pglite/includes" \
+        "$SCRIPT_DIR/pglite-native/pglite_wire_server.c" \
+        -o "$DIST_DIR/bin/pglite-wire" \
+        -L"$DIST_DIR/lib" -lpglite \
+        -Wl,-rpath,'$ORIGIN/../lib'
+    ok "pglite-wire installed   -> $DIST_DIR/bin/pglite-wire"
+
+    # ── headers ────────────────────────────────────────────────────────
+    mkdir -p "$DIST_DIR/include"
+    cp "$SCRIPT_DIR/pglite/includes/pglite.h" "$DIST_DIR/include/"
+    cp "$SCRIPT_DIR/pglite/includes/pglite-protocol.h" "$DIST_DIR/include/"
+    ok "headers installed    -> $DIST_DIR/include/"
+
+    # ── pkg-config ─────────────────────────────────────────────────────
+    mkdir -p "$DIST_DIR/lib/pkgconfig"
+    cat > "$DIST_DIR/lib/pkgconfig/pglite.pc" <<EOF
+prefix=$DIST_DIR
+libdir=\${prefix}/lib
+includedir=\${prefix}/include
+
+Name: pglite
+Description: Embedded PostgreSQL 17 as a C library
+Version: 0.1.0
+Libs: -L\${libdir} -Wl,-rpath,\${libdir} -lpglite
+Cflags: -I\${includedir}
+EOF
+    ok "pkg-config installed -> $DIST_DIR/lib/pkgconfig/pglite.pc"
+
+    timer_show
+}
+
+do_release() {
+    step "Release packaging"
+    timer_start
+
+    local REL_DIR="$SCRIPT_DIR/dist-release"
+    rm -rf "$REL_DIR"
+    mkdir -p "$REL_DIR/lib/pkgconfig" "$REL_DIR/include" "$REL_DIR/bin"
+
+    # Library: split debug info, strip the shipped copy.
+    cp "$DIST_DIR/lib/libpglite.so" "$REL_DIR/lib/libpglite.so"
+    objcopy --only-keep-debug "$REL_DIR/lib/libpglite.so" \
+        "$REL_DIR/lib/libpglite.so.debug"
+    strip --strip-unneeded "$REL_DIR/lib/libpglite.so"
+    objcopy --add-gnu-debuglink="$REL_DIR/lib/libpglite.so.debug" \
+        "$REL_DIR/lib/libpglite.so"
+    ln -sf libpglite.so "$REL_DIR/lib/pglite.so"
+
+    # Runtime files.
+    cp -R "$DIST_DIR/share" "$REL_DIR/"
+    cp -R "$DIST_DIR/bin/." "$REL_DIR/bin/"
+    cp "$SCRIPT_DIR/pglite/includes/pglite.h" "$REL_DIR/include/"
+    cp "$SCRIPT_DIR/pglite/includes/pglite-protocol.h" "$REL_DIR/include/"
+
+    # pkg-config with the release prefix.
+    cat > "$REL_DIR/lib/pkgconfig/pglite.pc" <<EOF
+prefix=\${pcfiledir}/../..
+libdir=\${prefix}/lib
+includedir=\${prefix}/include
+
+Name: pglite
+Description: Embedded PostgreSQL 17 as a C library
+Version: 0.1.0
+Libs: -L\${libdir} -Wl,-rpath,\${libdir} -lpglite
+Cflags: -I\${includedir}
+EOF
+
+    # Verify the release is self-contained: an external consumer builds and
+    # runs using only pkg-config and the release directory.
+    local VERIFY_DIR
+    VERIFY_DIR="$(mktemp -d /tmp/pglite-release-verify-XXXXXX)"
+    cat > "$VERIFY_DIR/consumer.c" <<'EOF'
+#include <pglite.h>
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv)
+{
+    pglite_database db = NULL;
+    pglite_connection conn = NULL;
+    pglite_result r = NULL;
+    if (argc < 2) return 1;
+    if (pglite_open(argv[1], &db) != PGLITE_SUCCESS) return 2;
+    if (pglite_connect(db, &conn) != PGLITE_SUCCESS) return 3;
+    if (pglite_query_ex(conn, "SELECT 'release-ok';", &r, NULL)
+        != PGLITE_SUCCESS) return 4;
+    int ok = strcmp(pglite_value_text(r, 0, 0), "release-ok") == 0;
+    pglite_destroy_result(&r);
+    pglite_disconnect(&conn);
+    pglite_close(&db);
+    return ok ? 0 : 5;
+}
+EOF
+    PKG_CONFIG_PATH="$REL_DIR/lib/pkgconfig" \
+        "${CC:-gcc}" -o "$VERIFY_DIR/consumer" "$VERIFY_DIR/consumer.c" \
+        $(PKG_CONFIG_PATH="$REL_DIR/lib/pkgconfig" pkg-config --cflags --libs pglite) \
+        || die "release consumer failed to build"
+    mkdir -p "$VERIFY_DIR/db"
+    cp -R "$REL_DIR/." "$VERIFY_DIR/db/"
+    echo postgres > "$VERIFY_DIR/db/password"
+    PGLITE_NATIVE_DIST="$VERIFY_DIR/db" "$VERIFY_DIR/consumer" "$VERIFY_DIR/db" \
+        || die "release consumer failed to run"
+    rm -rf "$VERIFY_DIR"
+    ok "release consumer verified (pkg-config build + query)"
+
+    tar -C "$SCRIPT_DIR" -czf "$SCRIPT_DIR/dist-release.tar.gz" \
+        "$(basename "$REL_DIR")"
+    ok "tarball -> $SCRIPT_DIR/dist-release.tar.gz"
+    ls -lh "$REL_DIR/lib/libpglite.so" "$SCRIPT_DIR/dist-release.tar.gz"
+    timer_show
+}
+
+do_test_regress() {
+    step "PostgreSQL official regression suite (pg_regress over wire mode)"
+    timer_start
+
+    info "building pg_regress + regress.so..."
+    make PORTNAME=emscripten -C src/test/regress pg_regress -j"$JOBS" >/dev/null 2>&1 \
+        || die "pg_regress build failed"
+    rm -f "$SCRIPT_DIR/src/test/regress/regress.so"
+    make PORTNAME=emscripten -C src/test/regress regress.so -j"$JOBS" >/dev/null 2>&1 \
+        || die "regress.so build failed"
+
+    local RDIR
+    RDIR="$(mktemp -d /tmp/pglite-regress-XXXXXX)"
+    local SOCK_DIR="$RDIR/sock"
+    local PORT=55444
+    mkdir -p "$SOCK_DIR"
+    cp -R "$DIST_DIR/." "$RDIR/db/"
+
+    # Stock "make check" overlays the regression-specific tsearch sample
+    # files (deliberately invalid affix variants etc.) into the instance's
+    # share/tsearch_data; tsdicts depends on them.
+    if [ -d "$SCRIPT_DIR/src/test/regress/data/tsearch_data" ]; then
+        cp "$SCRIPT_DIR/src/test/regress/data/tsearch_data/"* \
+            "$RDIR/db/share/tsearch_data/" 2>/dev/null || true
+    fi
+
+    # Boot once into "postgres" (creates cluster + pglite.json descriptor),
+    # stop, add the conventional "regression" database via the single-user
+    # feed, then serve with the backend booted directly into "regression".
+    # Stock pg_regress --use-existing neither drops nor creates the test
+    # database, and many expected outputs contain the database name.
+    PGLITE_NATIVE_DIST="$RDIR/db" \
+    TZ="America/Los_Angeles" \
+    PGLITE_BACKEND_OPTIONS="max_prepared_transactions=2 log_autovacuum_min_duration=-1 datestyle=Postgres,MDY timezone=America/Los_Angeles" \
+        "$RDIR/db/bin/pglite-wire" \
+        "$RDIR/db" "$SOCK_DIR/.s.PGSQL.$PORT" > "$RDIR/server0.log" 2>&1 &
+    local BOOT_PID=$!
+    for _ in $(seq 1 120); do
+        [ -S "$SOCK_DIR/.s.PGSQL.$PORT" ] && break
+        kill -0 $BOOT_PID 2>/dev/null || { cat "$RDIR/server0.log"; die "bootstrap wire server died"; }
+        sleep 1
+    done
+    kill -TERM $BOOT_PID 2>/dev/null
+    wait $BOOT_PID 2>/dev/null || true
+    rm -f "$SOCK_DIR/.s.PGSQL.$PORT"
+
+    cat > "$RDIR/mkregress.sql" <<'SQL'
+CREATE DATABASE regression TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C' STRATEGY file_copy;
+SQL
+    PGLITE_NATIVE_DIST="$RDIR/db" \
+        "$RDIR/db/bin/pglite-initdb" --single-feed "$RDIR/db" template1 \
+        "$RDIR/mkregress.sql" > "$RDIR/initdb.log" 2>&1 \
+        || { cat "$RDIR/initdb.log"; die "create regression db failed"; }
+
+    info "starting embedded wire server..."
+    # pg_regress expects these session defaults (stock pg_regress sets them
+    # before starting its temp instance; our backend starts inside
+    # pglite-wire, so the environment must be set here).
+    PGLITE_NATIVE_DIST="$RDIR/db" \
+    PGDATABASE=regression \
+    TZ="America/Los_Angeles" \
+    PGTZ="America/Los_Angeles" PGDATESTYLE="Postgres, MDY" \
+    PGLITE_BACKEND_OPTIONS="max_prepared_transactions=2 log_autovacuum_min_duration=-1 datestyle=Postgres,MDY timezone=America/Los_Angeles" \
+        "$RDIR/db/bin/pglite-wire" \
+        "$RDIR/db" "$SOCK_DIR/.s.PGSQL.$PORT" > "$RDIR/server.log" 2>&1 &
+    local SERVER_PID=$!
+
+    for _ in $(seq 1 120); do
+        [ -S "$SOCK_DIR/.s.PGSQL.$PORT" ] && break
+        kill -0 $SERVER_PID 2>/dev/null || { cat "$RDIR/server.log"; die "wire server died"; }
+        sleep 1
+    done
+    [ -S "$SOCK_DIR/.s.PGSQL.$PORT" ] || die "wire server socket never appeared"
+
+    # Stock pg_regress temp instances run with these postmaster settings.
+
+    info "running pg_regress (serial, official parallel_schedule)..."
+    local REGRESS_DIR="$SCRIPT_DIR/src/test/regress"
+    local OUT_DIR="$RDIR/out"
+    mkdir -p "$OUT_DIR"
+    set +e
+    local TESTS="${REGRESS_TESTS:-}"
+    local TEST_ARGS=()
+    if [ -n "$TESTS" ]; then
+        TEST_ARGS=($TESTS)   # positional EXTRA-TEST args
+    else
+        TEST_ARGS=(--schedule="$REGRESS_DIR/parallel_schedule")
+    fi
+    (cd "$REGRESS_DIR" && PGUSER=postgres timeout 2400 ./pg_regress \
+        --use-existing \
+        --host="$SOCK_DIR" --port="$PORT" \
+        --dbname=regression \
+        --bindir="$DIST_DIR/bin" \
+        --inputdir="$REGRESS_DIR" \
+        --outputdir="$OUT_DIR" \
+        --max-connections=1 \
+        --dlpath="$REGRESS_DIR" \
+        "${TEST_ARGS[@]}") \
+        > "$RDIR/pg_regress.log" 2>&1
+    local RC=$?
+    set -e
+
+    kill -TERM $SERVER_PID 2>/dev/null || true
+    wait $SERVER_PID 2>/dev/null || true
+
+    echo ""
+    local PASSED FAILED
+    PASSED=$(grep -c "^ok " "$RDIR/pg_regress.log" || true)
+    FAILED=$(grep -c "^not ok" "$RDIR/pg_regress.log" || true)
+    echo -e "${BOLD}pg_regress: $PASSED passed, $FAILED failed${RESET}"
+    echo "  logs:    $RDIR/pg_regress.log"
+    echo "  diffs:   $OUT_DIR/regression.diffs"
+    if [ $RC -ne 0 ] && [ ! -f "$OUT_DIR/regression.diffs" ]; then
+        tail -20 "$RDIR/pg_regress.log"
+        die "pg_regress crashed (rc=$RC)"
+    fi
+
+    # Compare failures against the checked-in baseline
+    # (pglite-native/regress-baseline.txt).  Only UNEXPECTED failures are
+    # regressions; baseline tests that now pass should be removed from it.
+    local BASELINE="$SCRIPT_DIR/pglite-native/regress-baseline.txt"
+    if [ -f "$BASELINE" ]; then
+        local ACTUAL_FILE EXPECTED_FILE
+        ACTUAL_FILE="$RDIR/failed_actual.txt"
+        EXPECTED_FILE="$RDIR/failed_expected.txt"
+        grep "^not ok" "$RDIR/pg_regress.log" \
+            | sed 's/^not ok [0-9]* *[-+] *//;s/ *[0-9]* ms$//' | sort -u \
+            > "$ACTUAL_FILE"
+        grep -vE "^\s*#|^\s*$" "$BASELINE" | awk '{print $1}' | sort -u \
+            > "$EXPECTED_FILE"
+
+        local UNEXPECTED FIXED
+        UNEXPECTED=$(comm -23 "$ACTUAL_FILE" "$EXPECTED_FILE")
+        FIXED=$(comm -13 "$ACTUAL_FILE" "$EXPECTED_FILE")
+
+        if [ -n "$FIXED" ]; then
+            echo ""
+            echo -e "${GREEN}fixed since baseline (remove from regress-baseline.txt):${RESET}"
+            echo "$FIXED" | sed 's/^/    /'
+        fi
+        if [ -n "$UNEXPECTED" ]; then
+            echo ""
+            echo -e "${RED}UNEXPECTED failures (not in baseline):${RESET}"
+            echo "$UNEXPECTED" | sed 's/^/    /'
+            die "regress regressions detected — see $OUT_DIR/regression.diffs"
+        fi
+        ok "all $FAILED failure(s) match the known-failure baseline"
+    else
+        [ "$FAILED" -eq 0 ] || warn "$FAILED regress test(s) failing — see $OUT_DIR/regression.diffs"
+    fi
     timer_show
 }
 
@@ -236,11 +536,11 @@ do_test() {
 
     info "building test binaries..."
     make -C native-tests clean 2>/dev/null || true
-    make -C native-tests PGLITE_DIST_DIR="$DIST_DIR" all \
+    make -C native-tests PGLITE_DIST_DIR="$DIST_DIR" ${SANITIZE:+SANITIZE="$SANITIZE"} all \
         || die "test compilation failed"
 
     info "running tests..."
-    local PASSED=0  FAILED=0  TOTAL=0
+    local PASSED=0  FAILED=0  KNOWN=0  XPASS=0  TOTAL=0
     local TEST_BINS
     TEST_BINS="$(cd native-tests && ls t_*.c 2>/dev/null | sed 's/\.c$//' | sort)"
 
@@ -248,28 +548,45 @@ do_test() {
         die "no test sources (t_*.c) found in native-tests/"
     fi
 
+    # Documented gaps that are scheduled for the protocol-engine milestone.
+    # They are reported explicitly instead of being hidden from the suite.
+    local KNOWN_FAIL_TESTS=""
+
     for t in $TEST_BINS; do
         TOTAL=$((TOTAL + 1))
         printf "  %-35s" "$t"
-        if PGLITE_NATIVE_DIST="$DIST_DIR" "./native-tests/$t" > /tmp/pglite-test-$t.log 2>&1; then
-            echo -e "${GREEN}PASS${RESET}"
-            PASSED=$((PASSED + 1))
+        # ulimit -c 0: a crashing test must not spend seconds writing a
+        # systemd-coredump during the suite.  To debug a crash:
+        #   native-tests/run-one.sh <t> --gdb     (or: coredumpctl info)
+        if (ulimit -c 0; PGLITE_NATIVE_DIST="$DIST_DIR" "./native-tests/$t" > /tmp/pglite-test-$t.log 2>&1); then
+            if [[ " $KNOWN_FAIL_TESTS " == *" $t "* ]]; then
+                echo -e "${YELLOW}XPASS${RESET}  (remove from KNOWN_FAIL_TESTS)"
+                XPASS=$((XPASS + 1))
+            else
+                echo -e "${GREEN}PASS${RESET}"
+                PASSED=$((PASSED + 1))
+            fi
         else
-            echo -e "${RED}FAIL${RESET}"
-            FAILED=$((FAILED + 1))
-            echo "    log: /tmp/pglite-test-$t.log"
+            if [[ " $KNOWN_FAIL_TESTS " == *" $t "* ]]; then
+                echo -e "${YELLOW}KNOWN${RESET} (Phase 1: real interrupt/cancel)"
+                KNOWN=$((KNOWN + 1))
+            else
+                echo -e "${RED}FAIL${RESET}"
+                FAILED=$((FAILED + 1))
+                echo "    log: /tmp/pglite-test-$t.log"
+            fi
         fi
     done
 
     echo ""
-    if [ "$FAILED" -eq 0 ]; then
-        ok "all $TOTAL tests passed"
+    if [ "$FAILED" -eq 0 ] && [ "$XPASS" -eq 0 ]; then
+        ok "all $TOTAL tests accounted for: $PASSED passed, $KNOWN known gaps"
     else
-        fail "$FAILED/$TOTAL tests failed"
+        fail "$FAILED failed, $XPASS unexpected pass(es), $KNOWN known gaps (of $TOTAL)"
     fi
 
     timer_show
-    [ "$FAILED" -eq 0 ] || return 1
+    [ "$FAILED" -eq 0 ] && [ "$XPASS" -eq 0 ] || return 1
 }
 
 do_clean() {
@@ -294,6 +611,34 @@ main() {
     echo ""
 
     case "$cmd" in
+        regress)
+            do_configure
+            do_test_regress
+            ;;
+        sanitize)
+            do_configure
+            # Full clean of everything that goes into the .so so all objects
+            # are rebuilt with sanitizer instrumentation.
+            for comp in src/backend src/common src/port src/timezone \
+                src/backend/utils/mb/conversion_procs src/backend/snowball \
+                src/pl/plpgsql/src; do
+                make PORTNAME=emscripten -C "$comp" clean >/dev/null 2>&1 || true
+            done
+            rm -f src/backend/pglite.o src/backend/pglite.so
+            do_headers
+            do_backend
+            do_pglite_so
+            do_test
+            # Restore a normal (non-sanitized) build afterwards.
+            warn "sanitized build finished; rerun ./build.sh build for a normal build"
+            ;;
+        release)
+            do_configure
+            do_headers
+            do_backend
+            do_pglite_so
+            do_release
+            ;;
         all)
             do_configure
             do_headers

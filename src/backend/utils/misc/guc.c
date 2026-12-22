@@ -1861,6 +1861,9 @@ SelectConfigFiles(const char *userDoption, const char *progname)
 	 * data_directory parameter is picked up to determine the data directory,
 	 * so that we can read the PG_AUTOCONF_FILENAME file next time.
 	 */
+#ifdef PGLITE_NATIVE_BUILD
+	ProcessConfigFile(PGC_POSTMASTER);
+#endif
 
 
 	/*
@@ -1902,6 +1905,9 @@ SelectConfigFiles(const char *userDoption, const char *progname)
 	 * since we have to determine the DataDir before we can find the autoconf
 	 * file, the alternatives seem worse.)
 	 */
+#ifdef PGLITE_NATIVE_BUILD
+	ProcessConfigFile(PGC_POSTMASTER);
+#endif
 
 
 	/*
@@ -3343,6 +3349,23 @@ parse_and_validate_value(struct config_generic *record,
  *
  * See also SetConfigOption for an external interface.
  */
+#if defined(PGLITE_NATIVE_BUILD)
+static void
+pglite_reject_unsupported_timeout_guc(const char *name, GucSource source)
+{
+	if (source < PGC_S_CLIENT)
+		return;
+
+	if (strcmp(name, "transaction_timeout") == 0 ||
+		strcmp(name, "idle_in_transaction_session_timeout") == 0 ||
+		strcmp(name, "idle_session_timeout") == 0 ||
+		strcmp(name, "client_connection_check_interval") == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("%s is not supported by embedded pglite", name)));
+}
+#endif
+
 int
 set_config_option(const char *name, const char *value,
 				  GucContext context, GucSource source,
@@ -3350,6 +3373,10 @@ set_config_option(const char *name, const char *value,
 				  bool is_reload)
 {
 	Oid			srole;
+
+#if defined(PGLITE_NATIVE_BUILD)
+	pglite_reject_unsupported_timeout_guc(name, source);
+#endif
 
 	/*
 	 * Non-interactive sources should be treated as having all privileges,
@@ -3389,6 +3416,9 @@ set_config_option_ext(const char *name, const char *value,
 					  GucAction action, bool changeVal, int elevel,
 					  bool is_reload)
 {
+#if defined(PGLITE_NATIVE_BUILD)
+	pglite_reject_unsupported_timeout_guc(name, source);
+#endif
 	return set_config_with_handle(name, NULL, value,
 								  context, source, srole,
 								  action, changeVal, elevel,

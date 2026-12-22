@@ -5,14 +5,8 @@
  * headers/macros so it can be built with a standard toolchain.
  */
 
-/* For handling REVOKE exception in initdb. */
-#if defined(__PGLITE__)
-#define FIXME 1
-#else
-#define FIXME 0
-#endif
-
 #define PGL_MAIN
+#define PGLITE_EMBEDDED_PROTOCOL
 #define PGL_INITDB_MAIN
 /* #define PGDEBUG_STARTUP */
 
@@ -29,6 +23,8 @@
 #include "replication/walsender.h"
 #include "storage/ipc.h"
 #include "storage/proc.h"
+#include "storage/pg_shmem.h"
+#include "utils/inval.h"
 #include "tcop/tcopprot.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
@@ -42,6 +38,9 @@
 #include <string.h>
 #include <sys/stat.h>           /* mkdir */
 #include <unistd.h>             /* chdir */
+#include <sys/wait.h>           /* waitpid for the initdb helper */
+#include <sys/ipc.h>
+#include <sys/shm.h>            /* shmdt/shmctl for initdb phase cleanup */
 
 /* Local headers */
 #include "../pglite/includes/pglite-native.h"
@@ -107,7 +106,13 @@ volatile bool idle_session_timeout_enabled = false;
 
 #include "../../src/backend/tcop/postgres.c"
 
+#include "pgl_error.c"
+
 #include "pgl_mains.c"
+
+#include "pgl_embedded.c"
+
+#include "pgl_fe.c"
 
 #include "pgl_stubs.h"
 
@@ -115,8 +120,9 @@ volatile bool idle_session_timeout_enabled = false;
 
 #include "pgl_initdb.c"
 
-// pgl_interactive_one, heart of the async loop.
-#include "./pgl_interactive_one.c"
+// The protocol entrypoint (pgl_interactive_one.c) was a WASM-era leftover and
+// contained a non-functional fake MD5 auth path.  It is removed from the
+// native build; v2 introduces a real PostgresMain-based entrypoint instead.
 
 #include "./pgl_capi.c"
 
@@ -262,6 +268,22 @@ extern int pgl_run_single_user_session(int single_argc, char *single_argv[],
                                        const char *username, FILE *stream,
                                        bool close_stream);
 
+static const char *
+pgl_fsync_setting(void)
+{
+	const char *value = getenv("PGLITE_FSYNC");
+
+	if (value != NULL &&
+		(strcmp(value, "0") == 0 ||
+		 pg_strcasecmp(value, "false") == 0 ||
+		 pg_strcasecmp(value, "off") == 0 ||
+		 pg_strcasecmp(value, "no") == 0))
+		return "fsync=off";
+
+	/* Match stock PostgreSQL: durability is on unless explicitly relaxed. */
+	return "fsync=on";
+}
+
 static void
 pgl_log_native_banner(void) {
     static bool printed = false;
@@ -287,8 +309,12 @@ main_post() {
      * Code after this point is allowed to use elog/ereport, though
      * localization of messages may not work right away, and messages won't go
      * anywhere but stderr until GUC settings get loaded.
+     *
+     * The C API may already have initialized memory contexts before the
+     * first query (e.g. pglite_prepare), so do not re-init them.
      */
-    MemoryContextInit();
+    if (TopMemoryContext == NULL)
+        MemoryContextInit();
 
     /*
      * Set up locale information
@@ -360,7 +386,7 @@ void pgl_backend() {
             "--single",
             "-B", "16", "-S", "512", "-f", "siobtnmh",
             "-D", (char *)PGDATA,
-            "-F", "-O", "-j",
+            "-c", (char *)pgl_fsync_setting(), "-O", "-j",
             "-c", (char *)pgl_log_min_messages_setting(),
             (char *)WASM_PGOPTS,
             "template1",
@@ -369,7 +395,6 @@ void pgl_backend() {
         int single_argc = sizeof(single_argv) / sizeof(char *) - 1;
         optind = 1;
         RePostgresSingleUserMain(single_argc, single_argv, PGUSER);
-//        AsyncPostgresSingleUserMain(single_argc, single_argv, PGUSER, async_restart);
         PDEBUG("# 365: initdb faking shutdown to complete WAL/OID states in single mode");
 
         goto backend_started;
@@ -383,7 +408,7 @@ void pgl_backend() {
         "--single",
         "-B", "16", "-S", "512", "-f", "siobtnmh",
         "-D", (char *)PGDATA,
-        "-F", "-O", "-j",
+        "-c", (char *)pgl_fsync_setting(), "-O", "-j",
         "-c", (char *)pgl_log_min_messages_setting(),
         (char *)WASM_PGOPTS,
         getenv("PGDATABASE"),
@@ -402,7 +427,17 @@ void pgl_backend() {
 
 
   backend_started:;
-    IsPostmasterEnvironment = true;
+    /*
+     * The initdb single-feed must keep IsPostmasterEnvironment=false for its
+     * whole run: that is what makes GetNewOidWithIndex() allocate system
+     * views/functions in the reserved initdb OID range (< FirstNormalObjectId)
+     * exactly like stock initdb's post-bootstrap phase.  With PME=true the
+     * feed assigned normal OIDs (>= 16384) to all system views, breaking
+     * restrict_nonsystem_relation_kind and anything else keying on
+     * FirstNormalObjectId.
+     */
+    if (!pgl_native_initdb_feed_mode)
+        IsPostmasterEnvironment = true;
     if (TransamVariables->nextOid < ((Oid) FirstNormalObjectId)) {
         /* IsPostmasterEnvironment is now true
            these will be executed when required in varsup.c/GetNewObjectId
@@ -634,6 +669,10 @@ pgl_resolve_dbname(const char *dbname) {
     const char *env_db = getenv("PGDATABASE");
     if (env_db && env_db[0])
         return env_db;
+    /*
+     * Single-user/initdb default: template1 exists from the bootstrap
+     * phase, while "postgres" is only created by the feed that runs here.
+     */
     return "template1";
 }
 
@@ -674,20 +713,27 @@ pgl_run_single_user_from_stream(FILE *stream, const char *dbname,
     const char *target_user = pgl_resolve_username(username);
     char *data_dir = pgl_resolve_datadir();
 
+	/*
+	 * The post-bootstrap initdb feed must run with search_path=pg_catalog and
+	 * exit_on_error=true, exactly like stock initdb: system views/functions
+	 * are created unqualified and a failure must abort initialization.  The
+	 * runtime path keeps errors recoverable and searches public first.
+	 */
+	const char *exit_on_error =
+		pgl_native_initdb_feed_mode ? "exit_on_error=true" : "exit_on_error=false";
+	const char *search_path =
+		pgl_native_initdb_feed_mode ? "search_path=pg_catalog" : "search_path=public,pg_catalog";
+
 	char *single_argv[] = {
 		pgl_resolve_progname(),
 		"--single",
 		"-B", "16", "-S", "512", "-f", "siobtnmh",
 		"-D", data_dir,
-		"-F", "-O", "-j",
+		"-c", (char *)pgl_fsync_setting(), "-O", "-j",
 		"-c", (char *)pgl_log_min_messages_setting(),
 		(char *)WASM_PGOPTS,
-		/*
-		 * Runtime query path must keep ERROR recoverable; bootstrap/initdb
-		 * can still use ExitOnAnyError semantics via their own argv paths.
-		 */
-		"-c", "exit_on_error=false",
-		"-c", "search_path=public,pg_catalog",
+		"-c", (char *)exit_on_error,
+		"-c", (char *)search_path,
 		(char *)target_db,
 		NULL
 	};
@@ -754,6 +800,133 @@ pgl_native_initdb_if_needed(void) {
     pgl_initdb_called = true;
     pgl_initdb_rc = pgl_initdb();
     return pgl_initdb_rc;
+}
+
+/*
+ * Flush dirty buffers and write a shutdown checkpoint without terminating the
+ * process.  Used by the initdb helper between its bootstrap and single-feed
+ * phases, and again before it exits.  Without this, a fresh process cannot
+ * see the cluster created by bootstrap (dirty pages live only in shared
+ * memory).
+ */
+void
+pgl_native_prepare_shutdown(void)
+{
+	/*
+	 * Flush dirty buffers and WAL with a shutdown checkpoint.
+	 *
+	 * Do not run the full shmem_exit() callback chain here: immediately after
+	 * bootstrap it hits "could not find entry in sinval array" and panics.
+	 * Instead detach and IPC_RMID the System V segment directly.  This is
+	 * required between initdb phases: without it the next process sees a
+	 * stale segment whose creator is gone and crashes in
+	 * PGSharedMemoryIsInUse().  The helper execs or _exit()s right after, so
+	 * backend-local state does not need to survive.
+	 */
+	ShutdownXLOG(0, 0);
+
+	if (UsedShmemSegAddr != NULL)
+	{
+		(void) shmdt(UsedShmemSegAddr);
+		UsedShmemSegAddr = NULL;
+	}
+	if (UsedShmemSegID != 0)
+	{
+		(void) shmctl((int) UsedShmemSegID, IPC_RMID, NULL);
+		UsedShmemSegID = 0;
+	}
+
+	/* The helper exits without proc_exit(), so remove its data-dir lock. */
+	if (PGDATA != NULL)
+	{
+		char		lock_path[PATH_MAX];
+
+		snprintf(lock_path, sizeof(lock_path), "%s/postmaster.pid", PGDATA);
+		(void) unlink(lock_path);
+	}
+}
+
+const char *
+pgl_native_initdb_feed_path(void)
+{
+	return IDB_PIPE_SINGLE;
+}
+
+/*
+ * Run initdb in a separate process.  Bootstrap and the post-bootstrap
+ * single-user feed must not share one process: bootstrap leaves backend-local
+ * catalog state behind, and replaying the feed in that state fails on
+ * pg_largeobject REVOKE / view creation.
+ *
+ * Returns 0 if the cluster already exists or the helper succeeded.
+ */
+int
+pgl_native_run_initdb_helper(const char *prefix, const char *dbname)
+{
+	char		pg_version[PATH_MAX];
+	char		helper[PATH_MAX];
+	const char *env;
+	pid_t		pid;
+	int			status;
+
+	if (prefix == NULL || prefix[0] == '\0')
+		return -1;
+
+	/*
+	 * initdb always works against template1: bootstrap creates it, and the
+	 * post-bootstrap feed (which itself creates the "postgres" database)
+	 * runs there.  The caller's target database does not exist yet.
+	 */
+	dbname = "template1";
+
+	snprintf(pg_version, sizeof(pg_version), "%s/base/PG_VERSION", prefix);
+	if (access(pg_version, F_OK) == 0)
+		return 0;
+
+	env = getenv("PGLITE_INITDB_HELPER");
+	if (env != NULL && env[0] != '\0')
+		snprintf(helper, sizeof(helper), "%s", env);
+	else
+		snprintf(helper, sizeof(helper), "%s/bin/pglite-initdb", prefix);
+
+	if (access(helper, X_OK) != 0)
+	{
+		env = getenv("PGLITE_NATIVE_DIST");
+		if (env == NULL || env[0] == '\0')
+			env = getenv("PGLITE_DIST");
+		if (env != NULL && env[0] != '\0')
+			snprintf(helper, sizeof(helper), "%s/bin/pglite-initdb", env);
+	}
+
+	if (access(helper, X_OK) != 0)
+	{
+		fprintf(stderr,
+				"[pglite-native] WARNING: initdb helper not found at %s; "
+				"falling back to in-process initdb (cluster will be incomplete)\n",
+				helper);
+		return pgl_native_initdb_if_needed() < 0 ? -1 : 0;
+	}
+
+	pid = fork();
+	if (pid < 0)
+	{
+		perror("[pglite-native] fork for initdb helper");
+		return -1;
+	}
+
+	if (pid == 0)
+	{
+		execl(helper, helper, "--initdb", prefix, dbname, (char *) NULL);
+		_exit(127);
+	}
+
+	if (waitpid(pid, &status, 0) < 0)
+		return -1;
+
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+		return -1;
+
+	return 0;
 }
 
 int EMSCRIPTEN_KEEPALIVE

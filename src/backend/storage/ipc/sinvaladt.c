@@ -289,7 +289,29 @@ SharedInvalBackendInit(bool sendOnly)
 	 */
 	LWLockAcquire(SInvalWriteLock, LW_EXCLUSIVE);
 #if defined(__PGLITE__)
-    (void)oldPid;
+	/*
+	 * Embedded builds may re-initialize backends within one process; do not
+	 * error out on a stale slot owner.  The pgprocnos registration must still
+	 * happen (idempotently), otherwise CleanupInvalidationState() cannot find
+	 * the entry and PANICs at backend exit.
+	 */
+	(void) oldPid;
+	{
+		bool		registered = false;
+		int			i;
+
+		for (i = 0; i < shmInvalBuffer->numProcs; i++)
+		{
+			if (shmInvalBuffer->pgprocnos[i] == MyProcNumber)
+			{
+				registered = true;
+				break;
+			}
+		}
+		if (!registered)
+			shmInvalBuffer->pgprocnos[shmInvalBuffer->numProcs++] =
+				MyProcNumber;
+	}
 #else
 	oldPid = stateP->procPid;
 	if (oldPid != 0)
@@ -360,7 +382,15 @@ CleanupInvalidationState(int status, Datum arg)
 		}
 	}
 	if (i < 0)
+	{
+#if defined(__PGLITE__)
+		/* Embedded teardown may run callbacks after a partial init. */
+		LWLockRelease(SInvalWriteLock);
+		return;
+#else
 		elog(PANIC, "could not find entry in sinval array");
+#endif
+	}
 	segP->numProcs--;
 
 	LWLockRelease(SInvalWriteLock);

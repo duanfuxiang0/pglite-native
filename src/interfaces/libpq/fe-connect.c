@@ -2507,7 +2507,6 @@ pqConnectDBComplete(PGconn *conn)
 			last_whichhost = conn->whichhost;
 			last_whichaddr = conn->whichaddr;
 		}
-if(!flag) abort();
 		/*
 		 * Wait, if necessary.  Note that the initial state (just after
 		 * PQconnectStart) is to wait for the socket to select for writing.
@@ -3873,9 +3872,8 @@ keep_going:						/* We will come back to here until there is
 				/* OK, we have processed the message; mark data consumed */
 				conn->inStart = conn->inCursor;
 
-				if (res != STATUS_OK) {
+				if (res != STATUS_OK)
 					goto error_return;
-                }
 				/*
 				 * Just make sure that any data sent by pg_fe_sendauth is
 				 * flushed out.  Although this theoretically could block, it

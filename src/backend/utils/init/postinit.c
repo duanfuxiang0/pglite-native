@@ -67,6 +67,11 @@
 #include "utils/syscache.h"
 #include "utils/timeout.h"
 
+#if defined(__PGLITE__)
+/* pglite: set by the initdb single-feed phase (pgl_mains.c). */
+bool		pgl_native_initdb_feed_mode = false;
+#endif
+
 static HeapTuple GetDatabaseTuple(const char *dbname);
 static HeapTuple GetDatabaseTupleByOid(Oid dboid);
 static void PerformAuthentication(Port *port);
@@ -902,16 +907,28 @@ InitPostgres(const char *in_dbname, Oid dboid,
 	else if (!IsUnderPostmaster)
 	{
 #if defined(__PGLITE__)
-if (!strcmp( username , WASM_USERNAME )) {
-#endif
+		/*
+		 * The embedded wire backend serves real client sessions: it must go
+		 * through InitializeSessionUserId so that the session_authorization
+		 * GUC is properly initialized (PGC_S_OVERRIDE) and DISCARD ALL can
+		 * reset SET SESSION AUTHORIZATION between clients.  The standalone
+		 * shortcut leaves the GUC NULL, leaking session authorization across
+		 * wire sessions.  Bootstrap/single-user (initdb feed) keeps the
+		 * standalone path.
+		 */
+		if (!strcmp(username, WASM_USERNAME) && pgl_native_initdb_feed_mode)
+		{
+			InitializeSessionUserIdStandalone();
+			am_superuser = true;
+		}
+		else
+		{
+			InitializeSessionUserId(username, InvalidOid, false);
+			am_superuser = superuser();
+		}
+#else
 		InitializeSessionUserIdStandalone();
 		am_superuser = true;
-#if defined(__PGLITE__)
-} else {
-        //puts("# 894: switching session id");
-        InitializeSessionUserId(username, InvalidOid, false);
-		am_superuser = superuser();
-}
 #endif
 		if (!ThereIsAtLeastOneRole())
 			ereport(WARNING,
@@ -1428,11 +1445,26 @@ StatementTimeoutHandler(void)
 	if (ClientAuthInProgress)
 		sig = SIGTERM;
 
+#if defined(PGLITE_NATIVE_BUILD)
+	/*
+	 * Embedded backend: never send a process signal for self-cancel.  The
+	 * host owns SIGINT/SIGTERM; the backend only consumes the pending flag
+	 * at CHECK_FOR_INTERRUPTS().
+	 */
+	InterruptPending = true;
+	if (sig == SIGTERM)
+		ProcDiePending = true;
+	else
+		QueryCancelPending = true;
+	if (MyLatch != NULL)
+		SetLatch(MyLatch);
+#else
 #ifdef HAVE_SETSID
 	/* try to signal whole process group */
 	kill(-MyProcPid, sig);
 #endif
 	kill(MyProcPid, sig);
+#endif
 }
 
 /*
@@ -1441,11 +1473,18 @@ StatementTimeoutHandler(void)
 static void
 LockTimeoutHandler(void)
 {
+#if defined(PGLITE_NATIVE_BUILD)
+	InterruptPending = true;
+	QueryCancelPending = true;
+	if (MyLatch != NULL)
+		SetLatch(MyLatch);
+#else
 #ifdef HAVE_SETSID
 	/* try to signal whole process group */
 	kill(-MyProcPid, SIGINT);
 #endif
 	kill(MyProcPid, SIGINT);
+#endif
 }
 
 static void

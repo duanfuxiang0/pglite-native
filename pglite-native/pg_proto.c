@@ -1,6 +1,6 @@
 /*
  * this file is used by both interactive_file ( initdb boot/single )
- * and pgl_interactive_one()
+ * and the single-user stream loop
  *
  */
     switch (firstchar)

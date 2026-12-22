@@ -83,8 +83,19 @@ extern void process_postgres_switches(int argc, char *argv[],
 									  GucContext ctx, const char **dbname);
 extern void PostgresSingleUserMain(int argc, char *argv[],
 								   const char *username) pg_attribute_noreturn();
+#if defined(PGLITE_NATIVE_BUILD)
+/*
+ * The embedded backend's PostgresMain returns on client Terminate so that
+ * pgl_embedded_backend_main() can checkpoint and release shared memory.
+ * Declaring it noreturn makes the compiler delete everything after the
+ * call site (this actually happened: the shutdown checkpoint vanished).
+ */
+extern void PostgresMain(const char *dbname,
+						 const char *username);
+#else
 extern void PostgresMain(const char *dbname,
 						 const char *username) pg_attribute_noreturn();
+#endif
 extern long get_stack_depth_rlimit(void);
 extern void ResetUsage(void);
 extern void ShowUsage(const char *title);

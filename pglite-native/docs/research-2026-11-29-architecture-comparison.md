@@ -232,3 +232,12 @@ src/
 - Oliphaunt WASIX postmaster、移动端 E2E 的真实稳定性仅依据其文档与 CI 配置判断，未经第三方验证。
 - 「用户听说上游支持其他语言」的具体出处未能定位；官方（pglite-socket）与社区（Oliphaunt）两条最可能来源均已覆盖。
 - RFC 0021 native shell 的完成度：仓库中仅有 2026-03 的旧 `.o` 产物，无 shell 源码，按「规划中」处理。
+
+---
+
+## 后续（2026-11-30）
+
+本报告的“下一步建议”已被细化并修订为可执行路线图，见
+[`plan-2026-11-30-embedded-postgres-v2.md`](./plan-2026-11-30-embedded-postgres-v2.md)。
+修订要点：新增对本仓库的实测审计（10,893 导出符号、96 个未解析符号、25 个测试中 3 个失败、263 条编译告警、无有效 perf 数据），
+并把“借鉴 Oliphaunt”落到具体的 patch 系列、C API 分层与 Phase 0–4 验收标准上。

@@ -3177,26 +3177,24 @@ pgl_initdb_main() {
     char *pwfile = NULL;
     char *pgdata = NULL;
 
-    strconcat(tmpstr, "--pwfile=", (const char *)PREFIX);
-    pwfile = strcat_alloc(tmpstr, "/password");
-
-
-    strconcat(tmpstr, "--pwfile=", (const char *)PREFIX);
+    /*
+     * No --pwfile: the embedded backend owns authentication, so the
+     * superuser password is left unset (trust for local connections).
+     * This removes the historical requirement for a $PREFIX/password file.
+     */
     pgdata = strcat_alloc("--pgdata=", (const char *)PGDATA);
 
     char *argv[] = {
         strcat_alloc((const char *)PREFIX,"/bin/initdb"),
-    //    "--no-clean",
         "--wal-segsize=1",
         "--allow-group-access", "--no-sync",
         "-E", "UTF8",
     "--locale=C.UTF-8", "--locale-provider=libc",
-//    "--builtin-locale=en_US.UTF-8", "--locale-provider=builtin",
-//    "--locale-provider=icu", "--icu-locale=en-US", "--locale-provider=icu",
-        "-U", WASM_USERNAME, pwfile,  //"--pwfile=" WASM_PREFIX "/password",
-        pgdata, // "--pgdata=" WASM_PREFIX "/base",
+        "-U", WASM_USERNAME,
+        pgdata,
         NULL
     };
+    (void) pwfile;
 
     int argc = sizeof(argv) / sizeof(char*) - 1;
 

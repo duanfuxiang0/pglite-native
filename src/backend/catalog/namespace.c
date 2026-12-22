@@ -4522,7 +4522,27 @@ AtEOXact_Namespace(bool isCommit, bool parallel)
 	if (myTempNamespaceSubID != InvalidSubTransactionId && !parallel)
 	{
 		if (isCommit)
+		{
+#if defined(PGLITE_NATIVE_BUILD)
+			/*
+			 * The embedded backend recreates its temp namespace after every
+			 * wire-session reset; registering the exit callback per creation
+			 * overflows the before_shmem_exit table ("out of before_shmem_exit
+			 * slots").  The callback reads myTempNamespace at exit time, so
+			 * once per process is enough.  (cancel_before_shmem_exit is not
+			 * an option: it requires the entry to be the latest one.)
+			 */
+			static bool pgliteTempExitCbRegistered = false;
+
+			if (!pgliteTempExitCbRegistered)
+			{
+				before_shmem_exit(RemoveTempRelationsCallback, 0);
+				pgliteTempExitCbRegistered = true;
+			}
+#else
 			before_shmem_exit(RemoveTempRelationsCallback, 0);
+#endif
+		}
 		else
 		{
 			myTempNamespace = InvalidOid;
@@ -4644,7 +4664,44 @@ void
 ResetTempTableNamespace(void)
 {
 	if (OidIsValid(myTempNamespace))
+	{
+#if defined(PGLITE_NATIVE_BUILD)
+		/*
+		 * The embedded backend is reused across wire-protocol sessions, so
+		 * DISCARD ALL must return temp-namespace state to what a fresh
+		 * backend would have: no namespace at all.  Stock only empties the
+		 * namespace (keeping the schema for reuse), which leaves
+		 * myTempNamespace valid and suppresses the lazy-creation path --
+		 * observably different, e.g. PREPARE TRANSACTION after
+		 * "SET search_path TO pg_temp; SELECT current_schema()" must fail
+		 * because the transaction created the temp namespace.
+		 */
+		ObjectAddress object;
+
+		object.classId = NamespaceRelationId;
+		object.objectId = myTempNamespace;
+		object.objectSubId = 0;
+		performDeletion(&object, DROP_CASCADE,
+						PERFORM_DELETION_INTERNAL |
+						PERFORM_DELETION_QUIETLY |
+						PERFORM_DELETION_SKIP_EXTENSIONS);
+		if (OidIsValid(myTempToastNamespace))
+		{
+			object.objectId = myTempToastNamespace;
+			performDeletion(&object, DROP_CASCADE,
+							PERFORM_DELETION_INTERNAL |
+							PERFORM_DELETION_QUIETLY |
+							PERFORM_DELETION_SKIP_EXTENSIONS);
+		}
+		myTempNamespace = InvalidOid;
+		myTempToastNamespace = InvalidOid;
+		if (MyProc != NULL)
+			MyProc->tempNamespaceId = InvalidOid;
+
+#else
 		RemoveTempRelations(myTempNamespace);
+#endif
+	}
 }
 
 

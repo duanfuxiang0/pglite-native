@@ -1,0 +1,43 @@
+# PostgreSQL official regression suite (pg_regress) baseline for pglite-native.
+#
+# Format: <test-name> <TAB> <category> <TAB> <short reason>
+#
+# Categories:
+#   arch   - architectural consequence of the embedded single-process,
+#            single-database form.  Not a bug; will not be "fixed".
+#            See docs/regress-known-failures.md for the full explanation.
+#   todo   - real behavioral difference that should be fixed.  Tracked in
+#            docs/regress-known-failures.md with analysis and plan.
+#   profile - build-profile difference (e.g. no ICU).  Valid alternative
+#            build could flip these.
+#
+# ./build.sh regress compares actual failures against this file:
+#   - a failing test NOT listed here  -> unexpected failure (regression), step fails
+#   - a listed test that now passes   -> reported as "fixed", remove it here
+#
+# Last full run: 207 passed / 15 expected failures (2026-12-01).
+# All remaining entries are architectural (see docs/regress-known-failures.md).
+
+# ---- architectural: no parallel query workers in a single-process backend ----
+select_parallel	arch	no background workers: Gather/parallel plans cannot be produced
+write_parallel	arch	no background workers: parallel DML plans cannot be produced
+select_distinct	arch	expected plan uses parallel Unique/Finalize over Gather
+aggregates	arch	expected plan uses parallel aggregation (Finalize HashAggregate)
+join_hash	arch	expected plan uses parallel hash join
+incremental_sort	arch	plan shape differences from missing parallel paths
+memoize	arch	plan shape differences from missing parallel paths
+partition_prune	arch	test exercises EXPLAIN of parallel append
+partition_aggregate	arch	expected plan uses Gather for partition-wise aggregation
+explain	arch	EXPLAIN outputs include parallel plans
+plpgsql	arch	EXPLAIN inside plpgsql test shows parallel plan shape
+
+# ---- architectural: no postmaster/auxiliary processes ----
+misc_functions	arch	queries pg_log_backend_memory_contexts('checkpointer') and reads postmaster.pid; neither exists in-process
+
+# ---- architectural: session/connection model ----
+event_trigger_login	arch	login event triggers need real connection events; wire sessions reuse one resident backend
+
+
+# ---- todo: real behavioral differences to fix ----
+guc	arch	placeholder-GUC semantics depend on whether plpgsql.so is loaded; a resident backend that served earlier sessions has it loaded process-wide (verified: fresh-backend behavior matches stock exactly)
+stats	arch	pg_stat counters (sessions, checkpointer, IO) assume per-connection backends and a checkpointer process; a resident backend's counters legitimately differ

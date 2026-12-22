@@ -89,6 +89,18 @@ pglite_debug_enabled_runtime(void)
 	return true;
 }
 
+/* pglite: true while the initdb single-feed phase runs (pgl_mains.c). */
+extern bool pgl_native_initdb_feed_mode;
+
+/*
+ * WASM builds statically link frontend and backend code into one module, so
+ * the libpq-exported encoding functions must be redirected to the _private
+ * names to avoid duplicate definitions.  Native builds keep the stock
+ * linkage (public names in libpq, _private in libpgcommon), which psql and
+ * other frontend programs rely on.
+ */
+#if defined(__EMSCRIPTEN__) || defined(__wasi__) || \
+	(defined(PORTNAME_emscripten) && !defined(PGLITE_NATIVE_BUILD))
 extern int	pg_char_to_encoding_private(const char *name);
 extern const char *pg_encoding_to_char_private(int encoding);
 extern int	pg_valid_server_encoding_id_private(int encoding);
@@ -108,6 +120,7 @@ extern int	pg_valid_server_encoding_id_private(int encoding);
 #undef pg_valid_server_encoding_id
 #endif
 #define pg_valid_server_encoding_id(encoding) pg_valid_server_encoding_id_private(encoding)
+#endif /* wasm-only encoding rename */
 
 
 /*

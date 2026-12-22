@@ -116,7 +116,7 @@ find_active_timeout(TimeoutId id)
 
 bool insert_timeout_warned = false;
 
-#if defined(__PGLITE__)
+#if defined(__PGLITE__) && !defined(PGLITE_NATIVE_BUILD)
 static bool
 pglite_timeout_debug_enabled(void)
 {
@@ -138,7 +138,7 @@ static void
 insert_timeout(TimeoutId id, int index)
 {
 	int			i;
-#if defined(__PGLITE__)
+#if defined(__PGLITE__) && !defined(PGLITE_NATIVE_BUILD)
     if (!insert_timeout_warned) //(index<0)
     {
         insert_timeout_warned = true;

@@ -13,12 +13,6 @@ init_locale(const char *categoryname, int category, const char *locale) {
 }
 
 
-void
-PostgresMain(const char *dbname, const char *username) {
-    pg_unreachable();
-}
-
-
 // embedded initdb requirements
 void
 get_restricted_token(void) {
