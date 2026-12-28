@@ -579,7 +579,9 @@ pg_collation_actual_version(PG_FUNCTION_ARGS)
 
 
 /* will we use "locale -a" in pg_import_system_collations? */
-#if !defined(WIN32)
+/* Embedded clusters use built-in collations. Don't spawn a locale
+ * command or enumerate the host's locales at initialization. */
+#if !defined(WIN32) && !defined(PGLITE_NATIVE_BUILD)
 #define READ_LOCALE_A_OUTPUT
 #endif
 
@@ -868,14 +870,14 @@ pg_import_system_collations(PG_FUNCTION_ARGS)
 		maxaliases = 100;
 		aliases = (CollAliasData *) palloc(maxaliases * sizeof(CollAliasData));
 		naliases = 0;
+
 		locale_a_handle = OpenPipeStream("locale -a", "r");
-		if (locale_a_handle == NULL) {
-            puts("======================== ERROR ================");
+		if (locale_a_handle == NULL)
 			ereport(ERROR,
 					(errcode_for_file_access(),
 					 errmsg("could not execute command \"%s\": %m",
 							"locale -a")));
-        }
+
 		while (fgets(localebuf, sizeof(localebuf), locale_a_handle))
 		{
 			size_t		len;

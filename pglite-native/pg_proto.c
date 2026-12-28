@@ -55,11 +55,9 @@
 							       paramTypes, numParams);
 			    //valgrind_report_error_query(query_string);
 		    }
-#pragma warning "-------------------- TEST ------------------"
 #if defined(PGL_LOOP)
 send_ready_for_query = false;
 #endif
-#pragma warning "-------------------- /TEST ------------------"
 
 		    break;
 
@@ -78,12 +76,10 @@ send_ready_for_query = false;
 
 		        /* exec_bind_message does valgrind_report_error_query */
             }
-#pragma warning "-------------------- TEST ------------------"
 #if defined(PGL_LOOP)
 if (send_ready_for_query)
     send_ready_for_query = !pipelining;
 #endif
-#pragma warning "-------------------- /TEST ------------------"
 
 		    break;
 
@@ -105,13 +101,11 @@ PDEBUG("# 82: exec_execute_message");
 
 			    /* exec_execute_message does valgrind_report_error_query */
 		    }
-#pragma warning "-------------------- TEST ------------------"
 #if defined(PGL_LOOP)
 if (send_ready_for_query)
     send_ready_for_query = !pipelining;
 #endif
 
-#pragma warning "-------------------- /TEST ------------------"
 
 		    break;
 
@@ -198,13 +192,11 @@ if (send_ready_for_query)
 
 			    //valgrind_report_error_query("CLOSE message");
 		    }
-#pragma warning "-------------------- TEST ------------------"
 #if defined(PGL_LOOP)
 if (send_ready_for_query)
     send_ready_for_query = !pipelining;
 #endif
 
-#pragma warning "-------------------- /TEST ------------------"
 		    break;
 
 	    case 'D':			/* PqMsg_Describe : describe */
@@ -238,12 +230,10 @@ PDEBUG("# 187: exec_describe_ statement/portal");
 
 			    // valgrind_report_error_query("DESCRIBE message");
 		    }
-#pragma warning "-------------------- TEST ------------------"
 #if defined(PGL_LOOP)
 if (send_ready_for_query)
     send_ready_for_query = !pipelining;
 #endif
-#pragma warning "-------------------- /TEST ------------------"
 
 		    break;
 

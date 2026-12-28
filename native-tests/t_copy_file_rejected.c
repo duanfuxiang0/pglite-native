@@ -114,13 +114,22 @@ main(void)
 	pglite_free_error(error);
 	error = NULL;
 
+	/* A leading statement bypasses the convenience API's COPY prefix
+	 * check. The backend must still reject external program pipes. */
+	tu_assert(pglite_query_ex(conn, "SELECT 1; COPY cf_t TO PROGRAM 'true'",
+							  &result, &error) == PGLITE_ERROR, "backend rejects program");
+	tu_assert(pglite_error_sqlstate(conn) &&
+			  !strcmp(pglite_error_sqlstate(conn), "0A000"), "program SQLSTATE");
+	pglite_free_error(error);
+	error = NULL;
+
 	/* Session healthy after all rejections. */
 	tu_assert(pglite_query_ex(conn, "SELECT 1;", &result, &error) ==
 			  PGLITE_SUCCESS, "session healthy");
 	pglite_destroy_result(&result);
 
 	pglite_disconnect(&conn);
-	pglite_close(&db);
+	tu_assert(pglite_shutdown(&db) == PGLITE_SUCCESS, "shutdown before cleanup");
 	tu_rm_rf(prefix);
 	return 0;
 }

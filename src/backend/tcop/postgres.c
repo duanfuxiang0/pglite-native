@@ -3578,13 +3578,18 @@ check_stack_depth(void)
 bool
 stack_is_too_deep(void)
 {
+#if defined(PGLITE_NATIVE_BUILD) && defined(HAVE__BUILTIN_FRAME_ADDRESS)
+	/* Match set_stack_base(). ASan may put locals on a fake stack. */
+	const char *stack_top = __builtin_frame_address(0);
+#else
 	char		stack_top_loc;
+	const char *stack_top = &stack_top_loc;
+#endif
 	long		stack_depth;
 
-	/*
-	 * Compute distance from reference point to my local variables
-	 */
-	stack_depth = (long) (stack_base_ptr - &stack_top_loc);
+	if (stack_base_ptr == NULL)
+		return false;
+	stack_depth = (long) ((uintptr_t) stack_base_ptr - (uintptr_t) stack_top);
 
 	/*
 	 * Take abs value, since stacks grow up on some machines, down on others
@@ -3592,16 +3597,7 @@ stack_is_too_deep(void)
 	if (stack_depth < 0)
 		stack_depth = -stack_depth;
 
-	/*
-	 * Trouble?
-	 *
-	 * The test on stack_base_ptr prevents us from erroring out if called
-	 * during process setup or in a non-backend process.  Logically it should
-	 * be done first, but putting it here avoids wasting cycles during normal
-	 * cases.
-	 */
-	if (stack_depth > max_stack_depth_bytes &&
-		stack_base_ptr != NULL)
+	if (stack_depth > max_stack_depth_bytes)
 		return true;
 
 	return false;
@@ -4272,6 +4268,11 @@ PostgresMain(const char *dbname, const char *username)
 	 * an issue for signals that are locally generated, such as SIGALRM and
 	 * SIGPIPE.)
 	 */
+#ifdef PGLITE_NATIVE_BUILD
+	/* The in-process backend has no process signals to install. Internal
+	 * wakeups use the latch pipe, cancellation flags and local deadlines. */
+	InitializeTimeouts();
+#else
 	if (am_walsender)
 		WalSndSignals();
 	else
@@ -4312,6 +4313,8 @@ PostgresMain(const char *dbname, const char *username)
 		pqsignal(SIGCHLD, SIG_DFL); /* system() requires this on some
 									 * platforms */
 	}
+
+#endif
 
 	/* Early initialization */
 	BaseInit();

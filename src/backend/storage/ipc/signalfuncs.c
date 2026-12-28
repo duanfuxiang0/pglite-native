@@ -276,6 +276,12 @@ pg_terminate_backend(PG_FUNCTION_ARGS)
 Datum
 pg_reload_conf(PG_FUNCTION_ARGS)
 {
+#ifdef PGLITE_NATIVE_BUILD
+	/* There is no postmaster. PID 0 would signal the host's process group. */
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("pg_reload_conf() requires a PostgreSQL server")));
+#endif
 	if (kill(PostmasterPid, SIGHUP))
 	{
 		ereport(WARNING,
@@ -296,6 +302,12 @@ pg_reload_conf(PG_FUNCTION_ARGS)
 Datum
 pg_rotate_logfile(PG_FUNCTION_ARGS)
 {
+#ifdef PGLITE_NATIVE_BUILD
+	/* There is no postmaster. PID 0 would signal the host's process group. */
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("pg_rotate_logfile() requires a PostgreSQL server")));
+#endif
 	if (!Logging_collector)
 	{
 		ereport(WARNING,

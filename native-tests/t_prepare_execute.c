@@ -67,6 +67,11 @@ main(void)
 				  strcmp(pglite_value_text(result, 0, 0), "") == 0,
 				  "empty parameter");
 		pglite_destroy_result(&result);
+		tu_assert(pglite_query(conn, "SELECT custom_plans + generic_plans "
+							   "FROM pg_prepared_statements WHERE name = 'text_stmt'",
+							   &result) == PGLITE_SUCCESS, "inspect plan use");
+		tu_assert(pglite_value_int32(result, 0, 0) == 3, "Bind uses the named plan");
+		pglite_destroy_result(&result);
 		pglite_statement_close(&stmt);
 	}
 
@@ -124,7 +129,7 @@ main(void)
 	}
 
 	pglite_disconnect(&conn);
-	pglite_close(&db);
+	tu_assert(pglite_shutdown(&db) == PGLITE_SUCCESS, "shutdown before cleanup");
 
 	tu_rm_rf(prefix);
 	return 0;

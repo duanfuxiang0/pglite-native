@@ -32,6 +32,8 @@ SUBDIRS = access archive backup bootstrap catalog parser commands executor \
 
 include $(srcdir)/common.mk
 
+
+
 # As of 1/2010:
 # The probes.o file is necessary for dtrace support on Solaris, and on recent
 # versions of systemtap.  (Older systemtap releases just produce an empty
@@ -68,6 +70,10 @@ override LDFLAGS := $(LDFLAGS) $(LDFLAGS_EX) $(LDFLAGS_EX_BE)
 ##########################################################################
 
 all: submake-libpgport submake-catalog-headers submake-utils-headers postgres $(POSTGRES_IMP)
+
+ifeq ($(PGLITE_BUILD_MODE),native)
+include $(top_srcdir)/pglite-native/native.mk
+endif
 
 ifneq ($(PORTNAME), cygwin)
 ifneq ($(PORTNAME), win32)
@@ -245,7 +251,11 @@ generated-parser-sources:
 
 ##########################################################################
 
+ifeq ($(PGLITE_BUILD_MODE),native)
+install-native-data: installdirs
+else
 install: all installdirs install-bin
+endif
 ifeq ($(PORTNAME), cygwin)
 ifeq ($(MAKE_DLL), true)
 	$(INSTALL_DATA) libpostgres.a '$(DESTDIR)$(libdir)/libpostgres.a'

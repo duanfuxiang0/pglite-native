@@ -15,7 +15,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include "../pglite/includes/pglite-protocol.h"
+#include "../pglite/includes/pglite-native.h"
+#include "frontend.h"
 
 #define PGL_PROTO_ERRBUF 1024
 
@@ -30,6 +31,7 @@ struct pglite_protocol_conn
 {
 	int			fd;
 	bool		owns_backend;
+	char		transaction_status;
 	char		sqlstate[6];
 	char		error[PGL_PROTO_ERRBUF];
 	char		error_severity[16];
@@ -49,6 +51,12 @@ struct pglite_protocol_conn
 	int32_t   *lengths;
 	int16_t   *formats;
 };
+
+char
+pglite_frontend_transaction_status(const pglite_protocol_conn *conn)
+{
+	return conn->transaction_status;
+}
 
 static void fe_free_columns(pglite_protocol_conn *conn);
 static void fe_free_values(pglite_protocol_conn *conn);
@@ -113,13 +121,11 @@ fe_read_message(int fd, char *type, unsigned char **payload, uint32_t *len)
 	unsigned char header[5];
 	uint32_t	msg_len;
 
-	if (fe_read_full(fd, header, 1) != 0)
+	if (fe_read_full(fd, header, sizeof(header)) != 0)
 		return -1;
 	*type = (char) header[0];
 
-	if (fe_read_full(fd, header, 4) != 0)
-		return -1;
-	msg_len = fe_be32(header);
+	msg_len = fe_be32(header + 1);
 	if (msg_len < 4 || msg_len > 1024u * 1024u * 1024u)
 		return -1;				/* protocol max message size is 1GB */
 
@@ -155,15 +161,9 @@ static int
 fe_send_query(int fd, const char *sql)
 {
 	size_t		sql_len = strlen(sql) + 1;
-	unsigned char *payload = (unsigned char *) malloc(sql_len);
-	int			rc;
-
-	if (payload == NULL)
+	if (sql_len > INT32_MAX - 4)
 		return -1;
-	memcpy(payload, sql, sql_len);
-	rc = fe_send_message(fd, 'Q', payload, (uint32_t) sql_len);
-	free(payload);
-	return rc;
+	return fe_send_message(fd, 'Q', (const unsigned char *) sql, (uint32_t) sql_len);
 }
 
 static void
@@ -218,6 +218,8 @@ fe_store_error(pglite_protocol_conn *conn, const unsigned char *payload,
 static void
 fe_free_columns(pglite_protocol_conn *conn)
 {
+	/* Values belong to the old row description. Free before changing n. */
+	fe_free_values(conn);
 	if (conn->names != NULL)
 	{
 		for (int32_t c = 0; c < conn->column_count; c++)
@@ -289,7 +291,7 @@ fe_read_query_response(pglite_protocol_conn *conn,
 						rc = -1;
 						break;
 					}
-					n = (int16_t) ((payload[0] << 8) | payload[1]);
+					n = (payload[0] << 8) | payload[1];
 					fe_free_columns(conn);
 					conn->column_count = n;
 					conn->names = (char **) calloc((size_t) (n > 0 ? n : 1),
@@ -331,11 +333,11 @@ fe_read_query_response(pglite_protocol_conn *conn,
 					}
 					if (malformed)
 						rc = -1;
-					else if (columns_cb != NULL &&
+					else if (!aborted && columns_cb != NULL &&
 							 columns_cb(columns_arg, n,
 										(const char *const *) conn->names,
 										conn->oids) != 0)
-						rc = -1;
+						aborted = 1;
 					break;
 				}
 
@@ -350,7 +352,7 @@ fe_read_query_response(pglite_protocol_conn *conn,
 						rc = -1;
 						break;
 					}
-					n = (int16_t) ((payload[0] << 8) | payload[1]);
+					n = (payload[0] << 8) | payload[1];
 					if (n != conn->column_count)
 					{
 						rc = -1;
@@ -380,13 +382,14 @@ fe_read_query_response(pglite_protocol_conn *conn,
 						}
 						vlen = (int32_t) fe_be32(payload + i);
 						i += 4;
+						conn->formats[c] = conn->result_format;
 						if (vlen < 0)
 						{
 							conn->values[c] = NULL;
 							conn->lengths[c] = 0;
 							continue;
 						}
-						if (i + (uint32_t) vlen > len)
+						if ((uint32_t) vlen > len - i)
 						{
 							malformed = 1;
 							break;
@@ -394,13 +397,12 @@ fe_read_query_response(pglite_protocol_conn *conn,
 						conn->values[c] = (char *) malloc((size_t) vlen + 1);
 						if (conn->values[c] == NULL)
 						{
-							rc = -1;
+							malformed = 1;
 							break;
 						}
 						memcpy(conn->values[c], payload + i, (size_t) vlen);
 						conn->values[c][vlen] = '\0';
 						conn->lengths[c] = vlen;
-						conn->formats[c] = conn->result_format;
 						i += (uint32_t) vlen;
 					}
 					if (malformed)
@@ -421,14 +423,30 @@ fe_read_query_response(pglite_protocol_conn *conn,
 				break;
 
 			case 'Z':			/* ReadyForQuery */
+				if (len == 1)
+					conn->transaction_status = payload[0];
+				else
+					rc = -1;
+				break;
+
+			case 'G':			/* Unexpected CopyInResponse */
+				/* A simple query may contain COPY after another statement.
+				 * Returning here would strand the backend waiting for data. */
+				if (fe_send_message(conn->fd, 'f', (const unsigned char *) "use pglite_copy_in",
+									sizeof("use pglite_copy_in")) != 0)
+					rc = -1;
+				aborted = 1;
+				break;
+			case 'H':
+				aborted = 1;
 				break;
 
 			case 'C':			/* CommandComplete */
 				snprintf(conn->command_tag, sizeof(conn->command_tag), "%s",
 						 (const char *) payload);
-				if (command_cb != NULL &&
+				if (!aborted && command_cb != NULL &&
 					command_cb(command_arg, conn->command_tag) != 0)
-					rc = -1;
+					aborted = 1;
 				break;
 
 			case 'I':			/* EmptyQueryResponse */
@@ -452,6 +470,8 @@ fe_read_query_response(pglite_protocol_conn *conn,
 					if (chan_end == NULL)
 						break;
 					i += (uint32_t) (chan_end - channel) + 1;
+					if (i >= len || !memchr(payload + i, '\0', len - i))
+						break;
 					payload_str = (const char *) payload + i;
 
 					n = (FeNotify *) calloc(1, sizeof(*n));
@@ -501,7 +521,6 @@ fe_read_query_response(pglite_protocol_conn *conn,
 	}
 
 	fe_free_columns(conn);
-	fe_free_values(conn);
 	return (saw_error || aborted) ? -1 : rc;
 }
 
@@ -510,35 +529,39 @@ typedef struct FeBuf
 	unsigned char *data;
 	size_t		len;
 	size_t		cap;
+	bool		failed;
 } FeBuf;
 
-static void
-fe_buf_ensure(FeBuf *buf, size_t extra)
-{
-	size_t		need = buf->len + extra;
-
-	if (need <= buf->cap)
-		return;
-	size_t		cap = buf->cap == 0 ? 256 : buf->cap;
-
-	while (cap < need)
-		cap *= 2;
-	buf->data = (unsigned char *) realloc(buf->data, cap);
-	if (buf->data == NULL)
-	{
-		buf->len = 0;
-		buf->cap = 0;
-		return;
-	}
-	buf->cap = cap;
-}
-
+/*
+ * Construct the complete extended-query exchange before sending any bytes.
+ * Allocation failure cannot leave a half-sent Parse waiting for a Sync.
+ */
 static void
 fe_buf_bytes(FeBuf *buf, const void *data, size_t len)
 {
-	fe_buf_ensure(buf, len);
-	if (buf->data == NULL)
+	if (buf->failed || !len)
 		return;
+	if (len > INT32_MAX - buf->len)
+	{
+		buf->failed = true;
+		return;
+	}
+	if (buf->len + len > buf->cap)
+	{
+		size_t		cap = buf->cap ? buf->cap : 256;
+		unsigned char *next;
+
+		while (cap < buf->len + len)
+			cap *= 2;
+		next = realloc(buf->data, cap);
+		if (!next)
+		{
+			buf->failed = true;
+			return;
+		}
+		buf->cap = cap;
+		buf->data = next;
+	}
 	memcpy(buf->data + buf->len, data, len);
 	buf->len += len;
 }
@@ -574,6 +597,21 @@ fe_buf_str(FeBuf *buf, const char *s)
 	fe_buf_bytes(buf, s, strlen(s) + 1);
 }
 
+static size_t
+fe_buf_header(FeBuf *buf, unsigned char tag)
+{
+	fe_buf_u8(buf, tag);
+	fe_buf_u32(buf, 0);
+	return buf->failed ? 0 : buf->len - 4;
+}
+
+static void
+fe_buf_finish(FeBuf *buf, size_t offset)
+{
+	if (!buf->failed)
+		fe_put_be32(buf->data + offset, (uint32_t) (buf->len - offset));
+}
+
 int
 pglite_protocol_exec_params(pglite_protocol_conn *conn, const char *sql,
 							const pglite_protocol_param *params,
@@ -583,39 +621,57 @@ pglite_protocol_exec_params(pglite_protocol_conn *conn, const char *sql,
 							pglite_protocol_row_callback row_cb,
 							void *row_arg, char **out_error)
 {
+	return pglite_frontend_exec(conn, sql, NULL, params, param_count, result_format,
+								columns_cb, columns_arg, row_cb, row_arg, out_error);
+}
+
+int
+pglite_frontend_exec(pglite_protocol_conn *conn, const char *sql, const char *name,
+							const pglite_protocol_param *params,
+							int32_t param_count, int16_t result_format,
+							pglite_protocol_columns_callback columns_cb,
+							void *columns_arg,
+							pglite_protocol_row_callback row_cb,
+							void *row_arg, char **out_error)
+{
 	FeBuf		buf = {0};
+	size_t		offset;
 	int			all_text = 1;
 	int			rc;
 
 	if (out_error != NULL)
 		*out_error = NULL;
-	if (conn == NULL || sql == NULL || param_count < 0)
+	if (conn == NULL || (!sql && !name) || param_count < 0 || param_count > UINT16_MAX ||
+		(result_format != 0 && result_format != 1))
 		return -1;
 	if (param_count > 0 && params == NULL)
 		return -1;
 
 	for (int32_t i = 0; i < param_count; i++)
 	{
+		if ((params[i].value && params[i].len < 0) ||
+			(params[i].format != 0 && params[i].format != 1))
+			return -1;
 		if (params[i].format != 0)
 			all_text = 0;
 	}
 
-	/* Parse */
-	fe_buf_str(&buf, "");
-	fe_buf_str(&buf, sql);
-	fe_buf_u16(&buf, (uint16_t) param_count);
-	for (int32_t i = 0; i < param_count; i++)
-		fe_buf_u32(&buf, params[i].oid);
-	if (fe_send_message(conn->fd, 'P', buf.data, (uint32_t) buf.len) != 0)
+	/* A named PREPARE already has a parsed statement and a cached plan. */
+	if (!name)
 	{
-		free(buf.data);
-		return -1;
+		offset = fe_buf_header(&buf, 'P');
+		fe_buf_str(&buf, "");
+		fe_buf_str(&buf, sql);
+		fe_buf_u16(&buf, (uint16_t) param_count);
+		for (int32_t i = 0; i < param_count; i++)
+			fe_buf_u32(&buf, params[i].oid);
+		fe_buf_finish(&buf, offset);
 	}
-	buf.len = 0;
 
 	/* Bind */
+	offset = fe_buf_header(&buf, 'B');
 	fe_buf_str(&buf, "");
-	fe_buf_str(&buf, "");
+	fe_buf_str(&buf, name ? name : "");
 	if (all_text)
 		fe_buf_u16(&buf, 0);
 	else
@@ -637,35 +693,25 @@ pglite_protocol_exec_params(pglite_protocol_conn *conn, const char *sql,
 	}
 	fe_buf_u16(&buf, 1);
 	fe_buf_u16(&buf, (uint16_t) result_format);
-	if (fe_send_message(conn->fd, 'B', buf.data, (uint32_t) buf.len) != 0)
-	{
-		free(buf.data);
-		return -1;
-	}
-	buf.len = 0;
+	fe_buf_finish(&buf, offset);
 
 	/* Describe the portal so Execute returns RowDescription metadata. */
+	offset = fe_buf_header(&buf, 'D');
 	fe_buf_u8(&buf, 'P');
 	fe_buf_str(&buf, "");
-	if (fe_send_message(conn->fd, 'D', buf.data, (uint32_t) buf.len) != 0)
-	{
-		free(buf.data);
-		return -1;
-	}
-	buf.len = 0;
+	fe_buf_finish(&buf, offset);
 
 	/* Execute */
+	offset = fe_buf_header(&buf, 'E');
 	fe_buf_str(&buf, "");
 	fe_buf_u32(&buf, 0);
-	if (fe_send_message(conn->fd, 'E', buf.data, (uint32_t) buf.len) != 0)
-	{
-		free(buf.data);
-		return -1;
-	}
-	free(buf.data);
+	fe_buf_finish(&buf, offset);
 
-	/* Sync */
-	if (fe_send_message(conn->fd, 'S', NULL, 0) != 0)
+	offset = fe_buf_header(&buf, 'S');
+	fe_buf_finish(&buf, offset);
+	rc = buf.failed ? -1 : fe_write_full(conn->fd, buf.data, buf.len);
+	free(buf.data);
+	if (rc != 0)
 		return -1;
 
 	conn->result_format = result_format;
@@ -727,9 +773,9 @@ pglite_protocol_copy_out(pglite_protocol_conn *conn, const char *sql,
 			saw_error = 1;
 		}
 
+		if (type == 'Z' && len == 1)
+			conn->transaction_status = payload[0];
 		free(payload);
-		payload = NULL;
-
 		if (type == 'Z')
 			break;
 	}
@@ -792,6 +838,8 @@ pglite_protocol_copy_in(pglite_protocol_conn *conn, const char *sql,
 			fe_store_error(conn, payload, len);
 			saw_error = 1;
 		}
+		if (type == 'Z' && len == 1)
+			conn->transaction_status = payload[0];
 		free(payload);
 		if (type == 'Z')
 			break;
@@ -858,6 +906,8 @@ pglite_protocol_copy_in(pglite_protocol_conn *conn, const char *sql,
 			saw_error = 1;
 		}
 
+		if (type == 'Z' && len == 1)
+			conn->transaction_status = payload[0];
 		free(payload);
 		if (type == 'Z')
 			break;
@@ -875,7 +925,7 @@ pglite_protocol_copy_in(pglite_protocol_conn *conn, const char *sql,
 }
 
 int
-pglite_protocol_open(const char *path, const char *dbname,
+pglite_frontend_open(const char *path, const char *dbname,
 					 pglite_protocol_conn **out_conn)
 {
 	pglite_protocol_conn *conn;
@@ -902,20 +952,11 @@ pglite_protocol_open(const char *path, const char *dbname,
 	if (fe_read_query_response(conn, NULL, NULL, NULL, NULL, NULL, NULL) != 0)
 	{
 		fe_free_columns(conn);
-		fe_free_values(conn);
 		free(conn);
 		(void) pgl_native_embedded_stop();
 		return -1;
 	}
 
-	/*
-	 * PostgresMain has installed the backend's process-wide signal handlers.
-	 * They must stay in place while the backend is alive: the backend signals
-	 * itself (SIGUSR1 for proc-signals/sinval/barriers, SIGALRM for
-	 * statement_timeout), and a default or host handler would kill or
-	 * confuse the process.  The host's handlers are restored by
-	 * pgl_native_embedded_stop() when the backend exits.
-	 */
 	*out_conn = conn;
 	return 0;
 }
@@ -1003,6 +1044,32 @@ pglite_protocol_query(pglite_protocol_conn *conn, const char *sql,
 {
 	return pglite_protocol_query_ex(conn, sql, NULL, NULL,
 									callback, arg, out_error);
+}
+
+void
+pglite_frontend_dispatch(pglite_protocol_conn *conn,
+						 pglite_notification_handler handler, void *arg)
+{
+	FeNotify  **slot = &conn->notify_head;
+
+	conn->notify_tail = NULL;
+	while (*slot)
+	{
+		FeNotify   *n = *slot;
+
+		if (handler(arg, n->channel, n->payload))
+		{
+			*slot = n->next;
+			free(n->channel);
+			free(n->payload);
+			free(n);
+		}
+		else
+		{
+			conn->notify_tail = n;
+			slot = &n->next;
+		}
+	}
 }
 
 int
@@ -1094,7 +1161,7 @@ pglite_protocol_attach_fd(int fd)
 }
 
 int
-pglite_protocol_close(pglite_protocol_conn **conn_ptr)
+pglite_frontend_close(pglite_protocol_conn **conn_ptr)
 {
 	pglite_protocol_conn *conn;
 
@@ -1107,7 +1174,6 @@ pglite_protocol_close(pglite_protocol_conn **conn_ptr)
 	else
 		(void) close(conn->fd);
 	fe_free_columns(conn);
-	fe_free_values(conn);
 	while (conn->notify_head != NULL)
 	{
 		FeNotify   *n = conn->notify_head;

@@ -243,6 +243,26 @@ CleanupProcSignalState(int status, Datum arg)
 }
 
 /*
+ * The embedded process has one backend. Handle its own flags directly
+ * instead of sending SIGUSR1 to an arbitrary thread of the application.
+ */
+static int
+send_proc_signal(pid_t pid)
+{
+#ifdef PGLITE_NATIVE_BUILD
+	if (pid != MyProcPid)
+	{
+		errno = ESRCH;
+		return -1;
+	}
+	procsignal_sigusr1_handler(SIGUSR1);
+	return 0;
+#else
+	return kill(pid, SIGUSR1);
+#endif
+}
+
+/*
  * SendProcSignal
  *		Send a signal to a Postgres process
  *
@@ -275,7 +295,7 @@ SendProcSignal(pid_t pid, ProcSignalReason reason, ProcNumber procNumber)
 			/* Atomically set the proper flag */
 			slot->pss_signalFlags[reason] = true;
 			/* Send signal */
-			return kill(pid, SIGUSR1);
+			return send_proc_signal(pid);
 		}
 	}
 	else
@@ -300,7 +320,7 @@ SendProcSignal(pid_t pid, ProcSignalReason reason, ProcNumber procNumber)
 				/* Atomically set the proper flag */
 				slot->pss_signalFlags[reason] = true;
 				/* Send signal */
-				return kill(pid, SIGUSR1);
+				return send_proc_signal(pid);
 			}
 		}
 	}
@@ -374,7 +394,7 @@ EmitProcSignalBarrier(ProcSignalBarrierType type)
 		{
 			/* see SendProcSignal for details */
 			slot->pss_signalFlags[PROCSIG_BARRIER] = true;
-			kill(pid, SIGUSR1);
+			send_proc_signal(pid);
 		}
 	}
 

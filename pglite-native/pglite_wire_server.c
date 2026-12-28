@@ -65,12 +65,7 @@ main(int argc, char **argv)
 		return 1;
 	}
 
-	/*
-	 * Install stop handlers AFTER open: while a database is open the
-	 * backend owns the PG signal set (including SIGTERM); as a dedicated
-	 * server process we deliberately take SIGTERM/SIGINT back so that
-	 * "kill <pid>" triggers a clean wire_stop + shutdown.
-	 */
+	/* Only this standalone tool owns its process signal handlers. */
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = on_stop;
 	sigaction(SIGTERM, &sa, NULL);

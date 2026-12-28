@@ -80,7 +80,7 @@ send_startup(int fd)
 {
 	unsigned char msg[64];
 	uint32_t len;
-	size_t off = 0;
+	size_t off = 8;
 
 	memcpy(msg + off, "user", 5);
 	off += 5;
@@ -88,11 +88,11 @@ send_startup(int fd)
 	off += 9;
 	memcpy(msg + off, "database", 9);
 	off += 9;
-	memcpy(msg + off, "template1", 10);
-	off += 10;
+	memcpy(msg + off, "postgres", 9);
+	off += 9;
 	msg[off++] = '\0';
 
-	len = (uint32_t) (off + 4);
+	len = (uint32_t) off;
 	msg[0] = (unsigned char) (len >> 24);
 	msg[1] = (unsigned char) (len >> 16);
 	msg[2] = (unsigned char) (len >> 8);
@@ -172,11 +172,18 @@ main(void)
 
 	snprintf(socket_path, sizeof(socket_path), "/tmp/pglite-wire-%ld.sock",
 			 (long) getpid());
+	tu_assert(tu_write_file(socket_path, "keep") == 0, "path fixture");
+	tu_assert(pglite_wire_start(conn, socket_path, &error) == PGLITE_ERROR &&
+			  access(socket_path, F_OK) == 0, "do not unlink existing file");
+	pglite_free_error(error);
+	error = NULL;
+	unlink(socket_path);
 	tu_assert(pglite_wire_start(conn, socket_path, &error) == PGLITE_SUCCESS,
 			  "wire start");
 	if (error)
 		pglite_free_error(error);
 
+	tu_assert(pglite_query(conn, "SELECT 1", NULL) == PGLITE_ERROR, "wire owns socket");
 	fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	tu_assert(fd >= 0, "client socket");
 	memset(&addr, 0, sizeof(addr));
@@ -201,9 +208,17 @@ main(void)
 	}
 	close(fd);
 
+	/* A client that stalls halfway through startup must not block stop. */
+	fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	tu_assert(fd >= 0 && connect(fd, (struct sockaddr *) &addr, sizeof(addr)) == 0,
+			  "partial startup connect");
+	tu_assert(send_all(fd, "\0", 1) == 0, "partial startup header");
+	usleep(100000);
 	pglite_wire_stop(conn);
+	close(fd);
+	tu_assert(pglite_query(conn, "SELECT 1", NULL) == PGLITE_SUCCESS, "session returned");
 	pglite_disconnect(&conn);
-	pglite_close(&db);
+	tu_assert(pglite_shutdown(&db) == PGLITE_SUCCESS, "shutdown before cleanup");
 	unlink(socket_path);
 	tu_rm_rf(prefix);
 	return 0;

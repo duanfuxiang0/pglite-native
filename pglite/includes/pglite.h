@@ -52,18 +52,6 @@ typedef int (*pglite_exec_callback)(
 PGLITE_API const char *pglite_engine_name(void);
 
 /*
- * Signal policy for the embedded backend:
- * - host handlers for SIGUSR1/SIGUSR2/SIGINT/SIGTERM/SIGHUP/SIGCHLD are
- *   restored after backend startup and remain the host's;
- * - SIGALRM is reserved by statement_timeout while the database is open.
- *   This is an explicit profile constraint: hosts that need SIGALRM must
- *   either not use statement_timeout or multiplex through their own handler
- *   before pglite_open();
- * - SIGPIPE is left ignored by the backend to avoid killing the host on a
- *   closed FE socket.
- */
-
-/*
  * Lifecycle:
  * - pglite_open() takes a data-directory lock (one process per prefix).
  * - pglite_close() is a logical close: the backend stays resident and a
@@ -76,7 +64,7 @@ PGLITE_API void pglite_close(pglite_database *db);
 
 /*
  * Terminal shutdown: stops the resident backend, writes a shutdown
- * checkpoint, releases the data-directory lock and restores host signals.
+ * checkpoint and releases the data-directory lock.
  * This is a one-way door: pglite_open() fails for the rest of the process.
  * pglite_close() remains the logical close (backend stays resident).
  */
@@ -139,6 +127,20 @@ PGLITE_API pglite_state pglite_query_ex(
     const char *sql,
     pglite_result *out_result,
     char **out_error);
+
+/*
+ * Execute exactly one statement using PostgreSQL Parse/Bind. A NULL
+ * element represents SQL NULL, other values are NUL-terminated UTF-8
+ * strings. Bind parameters are referenced as $1, $2, ... in sql.
+ * The caller owns the result and error (destroy_result / free_error).
+ */
+PGLITE_API pglite_state pglite_query_params(
+	pglite_connection conn,
+	const char *sql,
+	const char *const *params,
+	size_t count,
+	pglite_result *out_result,
+	char **out_error);
 
 /*
  * query_ex2: result_format 0 = text (same as pglite_query_ex), 1 = binary.
@@ -273,10 +275,13 @@ typedef void (*pglite_notify_callback)(void *user_data,
                                        const char *payload);
 
 /*
- * LISTEN/NOTIFY (same session; cross-session needs wire/server mode).
+ * LISTEN/NOTIFY within the resident session.
  * pglite_notify_listen()/unlisten() use SQL LISTEN/UNLISTEN; notifications
  * are queued until a query completes (callback) or pglite_notify_poll() is
- * called.  callback may be NULL to poll manually.
+ * called. A NULL callback selects manual polling for that channel.
+ * Each channel has its own handler. Register handlers outside transaction
+ * blocks. The application must keep user_data alive until unlisten or
+ * disconnect. Callbacks run inside the operation and cannot re-enter it.
  */
 PGLITE_API pglite_state pglite_notify_listen(pglite_connection conn,
                                              const char *channel,
@@ -293,19 +298,9 @@ PGLITE_API int pglite_notify_poll(pglite_connection conn,
                                   void *user_data);
 
 /*
- * Signal ownership: while a database is open (from pglite_open until the
- * backend exits at pglite_shutdown), the embedded backend owns the
- * PostgreSQL signal set process-wide: SIGUSR1, SIGUSR2, SIGALRM, SIGINT,
- * SIGTERM, SIGHUP, SIGCHLD, SIGPIPE.  The host must not install or rely on
- * handlers for these signals in that window (SIGALRM is additionally
- * reserved for statement_timeout even conceptually).  The host's previous
- * handlers are saved at open and restored when the backend exits.
- */
-/*
- * Wire mode: listen on a Unix domain socket and serve standard PostgreSQL
- * clients (psql/libpq) on the resident backend, one at a time.  The socket
- * path is used as-is; psql expects a directory containing .s.PGSQL.<port>,
- * so a future convenience entry point may create that layout.
+ * Wire mode transfers exclusive use of the session to one Unix socket
+ * client at a time. Use an unused path in a private directory. There is
+ * no password check. Stop wire mode before any direct host query.
  */
 PGLITE_API pglite_state pglite_wire_start(pglite_connection conn,
                                           const char *socket_path,

@@ -1,5 +1,7 @@
 # pglite-native v2 规划：现状审计、深度对比与重架构路线
 
+> 历史文档，保留当时的设计和测试结论。当前行为以[架构审查](architecture.md)和[回归记录](regress-known-failures.md)为准。
+
 > 日期：2026-11-30
 > 范围：`postgres-pglite/pglite-native`（纯 C、原生 `libpglite.so`）
 > 基线：PostgreSQL 17.5（`configure.ac`），`git describe` = `REL_17_5-89`

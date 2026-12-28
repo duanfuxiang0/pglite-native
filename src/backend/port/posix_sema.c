@@ -54,7 +54,13 @@ typedef struct PGSemaphoreData
 	SemTPadded	sem_padded;
 } PGSemaphoreData;
 
+#ifdef USE_NAMED_POSIX_SEMAPHORES
+/* sem_open() can return an opaque kernel handle (e.g. on Darwin).
+ * It is not an address at which a PGSemaphoreData object lives. */
+#define PG_SEM_REF(x)	((sem_t *) (x))
+#else
 #define PG_SEM_REF(x)	(&(x)->sem_padded.pgsem)
+#endif
 
 #define IPCProtection	(0600)	/* access/modify by user only */
 
@@ -298,7 +304,7 @@ PGSemaphoreReset(PGSemaphore sema)
 	 * There's no direct API for this in POSIX, so we have to ratchet the
 	 * semaphore down to 0 with repeated trywait's.
 	 */
-#if defined(__PGLITE__)
+#if defined(__PGLITE__) && !defined(PGLITE_NATIVE_BUILD)
     sem_trywait(PG_SEM_REF(sema));
     return;
 #else
@@ -306,8 +312,6 @@ PGSemaphoreReset(PGSemaphore sema)
 	{
 		if (sem_trywait(PG_SEM_REF(sema)) < 0)
 		{
-
-
 			if (errno == EAGAIN || errno == EDEADLK)
 				break;			/* got it down to 0 */
 			if (errno == EINTR)

@@ -32,6 +32,7 @@
 #include "utils/timestamp.h"
 
 /* System headers */
+#include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
 #include <setjmp.h>             /* setjmp/longjmp for exit handling */
@@ -45,6 +46,46 @@
 /* Local headers */
 #include "../pglite/includes/pglite-native.h"
 #include "pgl_os.h"
+
+/*
+ * Runtime assets are trusted installation files, never executables from a
+ * database directory. Locate them relative to the loaded library, including
+ * when the entire distribution was relocated by an embedding application.
+ */
+static const char *
+pgl_runtime_helper(void)
+{
+	static char path[MAXPGPATH];
+	const char *dist = getenv("PGLITE_NATIVE_DIST");
+	char		lib[MAXPGPATH];
+	char	   *dir = NULL;
+	Dl_info		info;
+	int			n;
+
+	if (path[0])
+		return path;
+	if (!dist || !*dist)
+		dist = getenv("PGLITE_DIST");
+	if (dist && *dist)
+		dir = realpath(dist, NULL);
+	else if (dladdr((void *) pgl_runtime_helper, &info) && info.dli_fname)
+	{
+		dir = realpath(info.dli_fname, NULL);
+		if (dir)
+		{
+			get_parent_directory(dir);
+			get_parent_directory(dir);
+		}
+	}
+	if (!dir)
+		return NULL;
+	n = snprintf(lib, sizeof(lib), "%s/bin/pglite-initdb", dir);
+	free(dir);
+	if (n < 0 || (size_t) n >= sizeof(lib) || access(lib, X_OK) != 0)
+		return NULL;
+	strlcpy(path, lib, sizeof(path));
+	return path;
+}
 
 /* Global runtime state. */
 
@@ -110,21 +151,41 @@ volatile bool idle_session_timeout_enabled = false;
 
 #include "pgl_mains.c"
 
-#include "pgl_embedded.c"
+/*
+ * Embedded sessions get their paths from the API, independently of the
+ * application's libpq environment. Only the initdb executable uses the
+ * legacy single-user startup routine that sets environment variables.
+ */
+static int
+pgl_embedded_paths(const char *prefix)
+{
+	static char data[MAXPGPATH];
+	static char root[MAXPGPATH];
+	const char *exe = pgl_runtime_helper();
+	int			len;
 
-#include "pgl_fe.c"
+	if (!exe || strlcpy(root, prefix, sizeof(root)) >= sizeof(root))
+		return -1;
+	len = snprintf(data, sizeof(data), "%s/base", root);
+	if (len < 0 || (size_t) len >= sizeof(data))
+		return -1;
+	PGDATA = data;
+	PREFIX = root;
+	PGUSER = "postgres";
+	g_argv_stable[0] = (char *) exe;
+	g_argv = g_argv_stable;
+	g_argc = 1;
+	progname = get_progname(exe);
+	return 0;
+}
+
+#include "pgl_embedded.c"
 
 #include "pgl_stubs.h"
 
 #include "pgl_tools.h"
 
 #include "pgl_initdb.c"
-
-// The protocol entrypoint (pgl_interactive_one.c) was a WASM-era leftover and
-// contained a non-functional fake MD5 auth path.  It is removed from the
-// native build; v2 introduces a real PostgresMain-based entrypoint instead.
-
-#include "./pgl_capi.c"
 
 /*
  * Ensure native startup/initdb are executed at most once per process.
@@ -617,7 +678,7 @@ int EMSCRIPTEN_KEEPALIVE pgl_initdb() {
      
 	// get default or set default if not set
 	PREFIX = setdefault("PREFIX", WASM_PREFIX);
-	argv[0] = strcat_alloc(PREFIX, "/bin/postgres");
+	argv[0] = (char *) pgl_runtime_helper();
 	if (argv[0] == NULL)
 		return -1;
 
@@ -812,37 +873,32 @@ pgl_native_initdb_if_needed(void) {
 void
 pgl_native_prepare_shutdown(void)
 {
-	/*
-	 * Flush dirty buffers and WAL with a shutdown checkpoint.
-	 *
-	 * Do not run the full shmem_exit() callback chain here: immediately after
-	 * bootstrap it hits "could not find entry in sinval array" and panics.
-	 * Instead detach and IPC_RMID the System V segment directly.  This is
-	 * required between initdb phases: without it the next process sees a
-	 * stale segment whose creator is gone and crashes in
-	 * PGSharedMemoryIsInUse().  The helper execs or _exit()s right after, so
-	 * backend-local state does not need to survive.
-	 */
+	/* The SysV shim was marked IPC_RMID when attached. UsedShmemSegID
+	 * stores its key, not the kernel id and must never go to shmctl(). */
 	ShutdownXLOG(0, 0);
+	PGSharedMemoryDetach();
 
-	if (UsedShmemSegAddr != NULL)
-	{
-		(void) shmdt(UsedShmemSegAddr);
-		UsedShmemSegAddr = NULL;
-	}
-	if (UsedShmemSegID != 0)
-	{
-		(void) shmctl((int) UsedShmemSegID, IPC_RMID, NULL);
-		UsedShmemSegID = 0;
-	}
-
-	/* The helper exits without proc_exit(), so remove its data-dir lock. */
-	if (PGDATA != NULL)
+	/*
+	 * Only the single-user initdb tool creates a PostgreSQL PID file.
+	 * Its _exit/exec path skips on_proc_exit. Never unlink a file owned
+	 * by another server, or one encountered by the resident backend.
+	 */
+	if (pgl_startup_called && PGDATA != NULL)
 	{
 		char		lock_path[PATH_MAX];
+		char		line[64];
+		char		expected[64];
+		FILE	   *file;
 
 		snprintf(lock_path, sizeof(lock_path), "%s/postmaster.pid", PGDATA);
-		(void) unlink(lock_path);
+		snprintf(expected, sizeof(expected), "-%ld\n", (long) getpid());
+		file = fopen(lock_path, "r");
+		if (file)
+		{
+			if (fgets(line, sizeof(line), file) && strcmp(line, expected) == 0)
+				(void) unlink(lock_path);
+			fclose(file);
+		}
 	}
 }
 
@@ -884,27 +940,13 @@ pgl_native_run_initdb_helper(const char *prefix, const char *dbname)
 		return 0;
 
 	env = getenv("PGLITE_INITDB_HELPER");
-	if (env != NULL && env[0] != '\0')
-		snprintf(helper, sizeof(helper), "%s", env);
-	else
-		snprintf(helper, sizeof(helper), "%s/bin/pglite-initdb", prefix);
-
-	if (access(helper, X_OK) != 0)
+	if (!env || !*env)
+		env = pgl_runtime_helper();
+	if (!env || strlcpy(helper, env, sizeof(helper)) >= sizeof(helper) ||
+		access(helper, X_OK) != 0)
 	{
-		env = getenv("PGLITE_NATIVE_DIST");
-		if (env == NULL || env[0] == '\0')
-			env = getenv("PGLITE_DIST");
-		if (env != NULL && env[0] != '\0')
-			snprintf(helper, sizeof(helper), "%s/bin/pglite-initdb", env);
-	}
-
-	if (access(helper, X_OK) != 0)
-	{
-		fprintf(stderr,
-				"[pglite-native] WARNING: initdb helper not found at %s; "
-				"falling back to in-process initdb (cluster will be incomplete)\n",
-				helper);
-		return pgl_native_initdb_if_needed() < 0 ? -1 : 0;
+		fprintf(stderr, "[pglite] missing executable bin/pglite-initdb\n");
+		return -1;
 	}
 
 	pid = fork();
@@ -920,8 +962,11 @@ pgl_native_run_initdb_helper(const char *prefix, const char *dbname)
 		_exit(127);
 	}
 
-	if (waitpid(pid, &status, 0) < 0)
-		return -1;
+	while (waitpid(pid, &status, 0) < 0)
+	{
+		if (errno != EINTR)
+			return -1;
+	}
 
 	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
 		return -1;

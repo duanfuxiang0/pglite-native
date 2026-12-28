@@ -1,0 +1,19 @@
+pglite-native
+
+This independent project builds on PostgreSQL 17.5, the embedded work in
+ElectricSQL's PGlite and postgres-pglite, and the native runtime from
+duanfuxiang0/postgres-pglite. Its native build, lifecycle, protocol client,
+host integration and language bindings have been modified for this project.
+
+PostgreSQL source and derived portions retain the PostgreSQL License
+(see COPYRIGHT). The accompanying Apache License 2.0 applies to portions
+derived from Apache-licensed PGlite code. Original file-level notices
+and third-party licenses continue to apply.
+
+https://www.postgresql.org/
+https://github.com/electric-sql/pglite
+https://github.com/electric-sql/postgres-pglite
+https://github.com/duanfuxiang0/postgres-pglite
+
+The optional pgvector module retains its own license, copied to
+pgvector-LICENSE in distributions built with the module.

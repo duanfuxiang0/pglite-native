@@ -23,30 +23,15 @@
  * Determine which dynamic shared memory implementations will be supported
  * on this platform, and which one will be the default.
  */
-#if 0 // defined(__PGLITE__)
-    #define DEFAULT_DYNAMIC_SHARED_MEMORY_TYPE		DSM_IMPL_SYSV
-    #define USE_DSM_SYSV
-    extern PGDLLIMPORT int dynamic_shared_memory_type;
-    extern PGDLLIMPORT int min_dynamic_shared_memory;
-    #define PG_DYNSHMEM_DIR					"/tmp/pglite"
-    #define PG_DYNSHMEM_MMAP_FILE_PREFIX	"mmap."
-
-#elif 0 // defined(__PGLITE__)
-    #define DEFAULT_DYNAMIC_SHARED_MEMORY_TYPE		DSM_IMPL_MMAP
-    #define USE_DSM_MMAP
-    extern PGDLLIMPORT int dynamic_shared_memory_type;
-    extern PGDLLIMPORT int min_dynamic_shared_memory;
-    #define PG_DYNSHMEM_DIR					"/tmp/pglite"
-    #define PG_DYNSHMEM_MMAP_FILE_PREFIX	"mmap."
-
-#elif defined(__PGLITE__) && defined(PGLITE_NATIVE_BUILD)
-    #define DEFAULT_DYNAMIC_SHARED_MEMORY_TYPE		DSM_IMPL_MMAP
-    #define USE_DSM_POSIX
-    #define USE_DSM_MMAP
-    extern PGDLLIMPORT int dynamic_shared_memory_type;
-    extern PGDLLIMPORT int min_dynamic_shared_memory;
-    #define PG_DYNSHMEM_DIR					"/tmp/pglite"
-    #define PG_DYNSHMEM_MMAP_FILE_PREFIX	"mmap."
+#if defined(PGLITE_NATIVE_BUILD)
+#define DEFAULT_DYNAMIC_SHARED_MEMORY_TYPE	DSM_IMPL_MMAP
+#define USE_DSM_POSIX
+#define USE_DSM_MMAP
+extern PGDLLIMPORT int dynamic_shared_memory_type;
+extern PGDLLIMPORT int min_dynamic_shared_memory;
+/* Keep separate databases out of one another's mmap cleanup. */
+#define PG_DYNSHMEM_DIR					"pg_dynshmem"
+#define PG_DYNSHMEM_MMAP_FILE_PREFIX	"mmap."
 
 #elif defined(__PGLITE__)
     #define DEFAULT_DYNAMIC_SHARED_MEMORY_TYPE		DSM_IMPL_POSIX

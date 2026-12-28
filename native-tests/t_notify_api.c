@@ -84,12 +84,27 @@ main(void)
 	tu_assert(mixed.calls == 1, "unlistened notify ignored");
 	tu_assert(pglite_notify_poll(conn, NULL, NULL) == 0, "no more notifications");
 
+	/* A manual channel must coexist with another channel's callback. */
+	tu_assert(pglite_notify_listen(conn, "manual", NULL, NULL, NULL) ==
+			  PGLITE_SUCCESS, "manual listen");
+	run_sql(conn, "NOTIFY manual, 'queued'; NOTIFY chan1, 'again';");
+	tu_assert(st.calls == 2 && strcmp(st.payload, "again") == 0,
+			  "unlisten and manual listen leave chan1 subscribed");
+	tu_assert(pglite_notify_poll(conn, on_notify, &mixed) == 1,
+			  "manual notification still queued");
+	tu_assert(mixed.calls == 2 && strcmp(mixed.channel, "manual") == 0 &&
+			  strcmp(mixed.payload, "queued") == 0, "manual payload");
+	run_sql(conn, "NOTIFY manual, 'old';");
+	pglite_disconnect(&conn);
+	tu_assert(pglite_connect(db, &conn) == PGLITE_SUCCESS, "reconnect");
+	tu_assert(pglite_notify_poll(conn, on_notify, &mixed) == 0, "no stale events");
+
 	/* Bad channel name is API misuse. */
 	tu_assert(pglite_notify_listen(conn, "", NULL, NULL, NULL) ==
 			  PGLITE_ERROR, "empty channel rejected");
 
 	pglite_disconnect(&conn);
-	pglite_close(&db);
+	tu_assert(pglite_shutdown(&db) == PGLITE_SUCCESS, "shutdown before cleanup");
 	tu_rm_rf(prefix);
 	return 0;
 }

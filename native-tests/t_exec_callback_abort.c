@@ -52,7 +52,7 @@ main(void)
 	pglite_free_error(err);
 
 	pglite_disconnect(&conn);
-	pglite_close(&db);
+	tu_assert(pglite_shutdown(&db) == PGLITE_SUCCESS, "shutdown before cleanup");
 	tu_rm_rf(prefix);
 	return 0;
 }

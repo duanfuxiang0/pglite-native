@@ -305,8 +305,12 @@ pq_init(ClientSocket *client_sock)
 								   port->sock, NULL, NULL);
 	latch_pos = AddWaitEventToSet(FeBeWaitSet, WL_LATCH_SET, PGINVALID_SOCKET,
 								  MyLatch, NULL);
-	AddWaitEventToSet(FeBeWaitSet, WL_POSTMASTER_DEATH, PGINVALID_SOCKET,
-					  NULL, NULL);
+#ifdef PGLITE_NATIVE_BUILD
+	/* A standalone protocol backend has no postmaster death pipe. */
+	if (IsUnderPostmaster)
+#endif
+		AddWaitEventToSet(FeBeWaitSet, WL_POSTMASTER_DEATH, PGINVALID_SOCKET,
+						  NULL, NULL);
 	/*
 	 * The event positions match the order we added them, but let's sanity
 	 * check them to be sure.

@@ -524,7 +524,7 @@ pg_file_exists(const char *name)
 void
 pg_flush_data(int fd, off_t offset, off_t nbytes)
 {
-#if defined(__PGLITE__)
+#if defined(__PGLITE__) && !defined(PGLITE_NATIVE_BUILD)
     //int res = sync_file_range(fd, offset, nbytes, SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
     (void)fsync(fd);
     // fprintf(stderr, "# pg_flush_data(int fd=%d, off_t offset=%lld, off_t nbytes=%lld res=%d\n", fd,offset,nbytes, res);
@@ -2686,7 +2686,18 @@ OpenTransientFilePerm(const char *fileName, int fileFlags, mode_t fileMode)
 
 	return -1;					/* failure */
 }
-#if !defined(__PGLITE__)
+#if defined(PGLITE_NATIVE_BUILD)
+/* The host owns SIGPIPE. Never run PostgreSQL's signal-switching popen
+ * path or the WASM port's synthetic locale stream inside the process. */
+FILE *
+OpenPipeStream(const char *command, const char *mode)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("external program pipes are not supported in pglite-native")));
+	return NULL;
+}
+#elif !defined(__PGLITE__)
 /*
  * Routines that want to initiate a pipe stream should use OpenPipeStream
  * rather than plain popen().  This lets fd.c deal with freeing FDs if

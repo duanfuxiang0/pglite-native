@@ -48,7 +48,7 @@ main(void)
 					"client_connection_check_interval must be explicit unsupported");
 
 	pglite_disconnect(&conn);
-	pglite_close(&db);
+	tu_assert(pglite_shutdown(&db) == PGLITE_SUCCESS, "shutdown before cleanup");
 	tu_rm_rf(prefix);
 	return 0;
 }

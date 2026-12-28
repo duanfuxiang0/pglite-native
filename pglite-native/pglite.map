@@ -1,0 +1,8 @@
+/* Public C interface. PostgreSQL extensions also need the backend's
+ * exported symbols. They belong to a separate, version-specific ABI. */
+PGLITE_API {
+    global: pglite_*;
+};
+PGLITE_BACKEND {
+    global: *;
+};

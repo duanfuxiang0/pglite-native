@@ -1,115 +1,15 @@
-# AGENTS.md
+# Working in pglite-native
 
-This file provides guidance for agentic coding tools working in this
-repository.
+The default and development branch is `native`. The engine derives from PostgreSQL 17.5 (`5e2f3df49d`) and the native integration at `dbe81ff91c`. Preserve PostgreSQL attribution and the licenses applicable to PGlite and extensions. File project issues only in `duanfuxiang0/pglite-native` unless the user specifically requests another repository.
 
-## Project Snapshot
+Read [the architecture review](pglite-native/docs/architecture.md) and [source map](pglite-native/docs/code-boundary.md) before changing backend code. Dated design documents and WASM scripts describe earlier work.
 
-`postgres-pglite` is a PostgreSQL fork for embedded, single-process use.
-Current active work is based on the `pglite/REL_17_9` line.
+- Build with `./build.sh build`, or `./build.sh` to also run the native contracts. Run `./build.sh test` against an existing build.
+- Exercise a binding with `./bindings/test.sh python` or all eight with `./bindings/test.sh`. Run `python3 bindings/python/test_transactions.py` for the integration example.
+- After backend or protocol changes run `./build.sh regress`. Check the actual diffs against [the documented baseline](pglite-native/docs/regress-known-failures.md). Do not loosen expected outputs to make tests pass.
+- For optional pgvector use `git submodule update --init pglite/vector` followed by `./build.sh vector`. Run `./build.sh release` to verify packaging in a relocated directory.
+- Test instrumentation in its own build tree. See [debugging](pglite-native/docs/debugging.md) for platform differences.
 
-Main build targets:
+Keep the host frontend in `pgl_capi.c` and `pgl_fe.c` independent of PostgreSQL memory contexts, error jumps and backend globals. Backend code follows PostgreSQL style with tabs, `postgres.h` first, `ereport` for backend errors and memory contexts for backend allocations. The published API is in `pglite/includes/pglite.h` and `pglite/includes/pglite-protocol.h`.
 
-- `pglite-native/`: native shared library (`dist/lib/pglite.so`)
-- `pglite-wasm/`: WASM/Emscripten build
-
-## Preferred Build Workflow
-
-Use `build.sh` as the primary entrypoint for native development:
-
-```bash
-./build.sh          # full build + native tests
-./build.sh build    # build only
-./build.sh test     # run native tests (requires prior build)
-./build.sh clean    # clean dist + native test artifacts
-```
-
-Useful environment flags:
-
-```bash
-DEBUG=true ./build.sh
-JOBS=16 ./build.sh build
-SKIP_TESTS=true ./build.sh
-FORCE_CONFIGURE=true ./build.sh build
-```
-
-## Testing
-
-Primary test path:
-
-```bash
-./build.sh test
-```
-
-This runs all `native-tests/t_*.c` binaries and writes per-test logs to
-`/tmp/pglite-test-<name>.log` on failure.
-
-Manual test execution example:
-
-```bash
-PGLITE_NATIVE_DIST="$(pwd)/dist" ./native-tests/t_smoke
-```
-
-PostgreSQL regression tests remain useful for core changes:
-
-```bash
-make -C src/test/regress check
-cd src/test/regress && ./runtest single <testname>
-```
-
-## Architecture Notes
-
-Core pglite integration points:
-
-- protocol hooks:
-  `src/backend/utils/pglite_proto_hook.c`,
-  `src/include/pglite/result_hook.h`
-- fatal/exit interception:
-  `src/backend/storage/ipc/ipc.c`,
-  `src/backend/utils/error/elog.c`
-- embedded initdb:
-  `src/bin/initdb/initdb.c`
-
-Native composition model:
-
-- `pglite-native/pg_main.c` is a single compilation unit that includes
-  PostgreSQL main loop and pglite native files.
-- public C API lives in `pglite/includes/pglite.h`.
-
-Current runtime constraints:
-
-- single process / single database prefix
-- session identity is locked after first SQL execution
-- synchronous execution model
-- non-reentrant protocol hook usage
-
-## RFC And Design Docs
-
-Design docs are under `rfcs/`, including:
-
-- `0000-template.md`
-- `0001` to `0005` runtime RFC series
-- `000x-native-runtime-layout.md`
-- `minimal-closed-loop-plan.md`
-- `native_shell_rfc.md`
-
-When implementing behavior covered by these docs, update the corresponding
-RFC in the same change set.
-
-## Code Style
-
-- use tabs for indentation in C sources (PostgreSQL style)
-- backend includes start with `#include "postgres.h"`
-- frontend includes start with `#include "postgres_fe.h"`
-- include order: PostgreSQL header, system headers, local headers
-- use `ereport()`/`elog()` for errors
-- use PostgreSQL memory APIs (`palloc`, `pfree`, memory contexts), not
-  `malloc`/`free` in backend code
-- avoid variable-length arrays
-
-## Working Rules
-
-- do not discard unrelated local changes in a dirty working tree
-- avoid destructive git commands unless explicitly requested
-- keep modifications localized; prefer pglite-native and hook boundaries
-- treat `references/` as read-only
+Use one directory per worker process. Never delete a database before terminal shutdown. Keep engine changes narrowly guarded, preserve the host's signal handlers, cwd, locale and environment, and add a focused contract for each behavior change. Do not publish local links, generated distributions or user data. Preserve unrelated work.

@@ -248,8 +248,10 @@ InternalIpcMemoryCreate(IpcMemoryKey memKey, Size size)
 						 "memory configuration.") : 0));
 	}
 
+#ifndef PGLITE_NATIVE_BUILD
 	/* Register on-exit routine to delete the new segment */
 	on_shmem_exit(IpcMemoryDelete, Int32GetDatum(shmid));
+#endif
 
 	/* OK, should be able to attach to the segment */
 	memAddress = shmat(shmid, requestedAddress, PG_SHMAT_FLAGS);
@@ -261,6 +263,12 @@ InternalIpcMemoryCreate(IpcMemoryKey memKey, Size size)
 	/* Register on-exit routine to detach new segment before deleting */
 	on_shmem_exit(IpcMemoryDetach, PointerGetDatum(memAddress));
 
+#ifdef PGLITE_NATIVE_BUILD
+	/* No child attaches to our shim. Mark it for deletion on the final
+	 * detach (also covers helper exec, crashes and abrupt host exit). */
+	if (shmctl(shmid, IPC_RMID, NULL) < 0)
+		elog(FATAL, "could not mark embedded shared memory for removal: %m");
+#else
 	/*
 	 * Store shmem key and ID in data directory lockfile.  Format to try to
 	 * keep it the same length always (trailing junk in the lockfile won't
@@ -273,6 +281,7 @@ InternalIpcMemoryCreate(IpcMemoryKey memKey, Size size)
 				(unsigned long) memKey, (unsigned long) shmid);
 		AddToDataDirLockFile(LOCK_FILE_LINE_SHMEM_KEY, line);
 	}
+#endif
 
 	return memAddress;
 }

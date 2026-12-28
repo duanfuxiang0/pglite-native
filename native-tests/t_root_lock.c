@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "pglite.h"
+#include "pglite-protocol.h"
 
 #define CHILD_LOCKED 42
 #define CHILD_OPENED 43
@@ -60,6 +61,10 @@ main(void)
 			pglite_close(&cdb);
 			_exit(CHILD_OPENED);
 		}
+		pglite_protocol_conn *proto = NULL;
+
+		if (pglite_protocol_open(prefix, "postgres", &proto) == 0)
+			_exit(CHILD_OPENED);
 		_exit(CHILD_LOCKED);
 	}
 
@@ -67,6 +72,13 @@ main(void)
 
 	tu_assert(pglite_open(prefix, &db) == PGLITE_SUCCESS, "parent open");
 	tu_assert(pglite_connect(db, &conn) == PGLITE_SUCCESS, "parent connect");
+
+	/* A failed request for a different root cannot release our live lock. */
+	pglite_disconnect(&conn);
+	pglite_close(&db);
+	tu_assert(pglite_open("/", &db) == PGLITE_ERROR, "reject a different root");
+	tu_assert(pglite_open(prefix, &db) == PGLITE_SUCCESS, "reuse locked root");
+	tu_assert(pglite_connect(db, &conn) == PGLITE_SUCCESS, "connect again");
 
 	/* Tell the child the lock is held. */
 	tu_assert(write(pipefd[1], "x", 1) == 1, "signal child");
@@ -87,7 +99,7 @@ main(void)
 	pglite_destroy_result(&result);
 
 	pglite_disconnect(&conn);
-	pglite_close(&db);
+	tu_assert(pglite_shutdown(&db) == PGLITE_SUCCESS, "shutdown before cleanup");
 	tu_rm_rf(prefix);
 	return 0;
 }

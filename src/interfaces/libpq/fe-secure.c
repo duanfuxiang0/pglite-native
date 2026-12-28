@@ -45,7 +45,7 @@
 #include "libpq-fe.h"
 #include "libpq-int.h"
 
-#if defined(__PGLITE__)
+#if defined(__PGLITE__) && !defined(PGLITE_NATIVE_BUILD)
 #include "pglite-comm.h"
 #endif
 

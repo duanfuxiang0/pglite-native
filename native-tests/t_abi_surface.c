@@ -19,7 +19,7 @@ static const char *const stable_symbols[] = {
 	"pglite_open", "pglite_close", "pglite_shutdown",
 	"pglite_connect", "pglite_disconnect",
 	/* queries */
-	"pglite_query", "pglite_query_ex", "pglite_query_ex2",
+	"pglite_query", "pglite_query_ex", "pglite_query_ex2", "pglite_query_params",
 	"pglite_query_all", "pglite_free_results", "pglite_query_batch",
 	"pglite_exec",
 	/* prepared */
@@ -62,11 +62,17 @@ main(void)
 {
 	const char *dist = tu_dist_dir();
 	char		so_path[PATH_MAX];
+#ifndef __APPLE__
 	char		cmd[PATH_MAX + 128];
+#endif
 	void	   *handle;
 
 	/* Conventional library name must exist. */
+#ifdef __APPLE__
+	snprintf(so_path, sizeof(so_path), "%s/lib/libpglite.dylib", dist);
+#else
 	snprintf(so_path, sizeof(so_path), "%s/lib/libpglite.so", dist);
+#endif
 	tu_assert(access(so_path, F_OK) == 0, "lib/libpglite.so exists");
 
 	handle = dlopen(so_path, RTLD_NOW | RTLD_GLOBAL);
@@ -83,7 +89,8 @@ main(void)
 	}
 	dlclose(handle);
 
-	/* Version nodes must be present. */
+#ifndef __APPLE__
+	/* Version nodes must be present in ELF libraries. */
 	snprintf(cmd, sizeof(cmd),
 			 "readelf --version-info '%s/lib/libpglite.so' 2>/dev/null "
 			 "| grep -q PGLITE_API", dist);
@@ -93,6 +100,8 @@ main(void)
 			 "readelf --version-info '%s/lib/libpglite.so' 2>/dev/null "
 			 "| grep -q PGLITE_BACKEND", dist);
 	tu_assert(system(cmd) == 0, "PGLITE_BACKEND version node present");
+
+#endif
 
 	/* Headers must be installed. */
 	snprintf(so_path, sizeof(so_path), "%s/include/pglite.h", dist);

@@ -1,43 +1,12 @@
-# native-tests (pglite native C API)
+# Native runtime contracts
 
-This directory contains black-box tests for the native `libpglite.so` C API.
+From the repository root, `./build.sh` builds the library and runs every `t_*.c` program, including `t_contract_*.c`. Use `./build.sh test` to repeat the tests against an existing build. The runner prints a private log directory, flags PANIC and sanitizer diagnostics, and fails on a nonzero exit. Test databases are created separately from the installation tree.
 
-## Prereqs
-
-- A built `pglite.so` install tree, typically at `postgres-pglite/dist/`:
-  - `dist/lib/pglite.so`
-  - `dist/bin/*`
-  - `dist/share/*`
-
-The tests create an isolated temp prefix under `/tmp/` and copy `dist/` into it
-for each test binary.
-
-## Run
-
-```bash
-cd postgres-pglite/native-tests
-make test
+```sh
+./build.sh build
+make -C native-tests t_bind_params
+PGLITE_NATIVE_DIST="$PWD/dist" ./native-tests/t_bind_params
+make -C native-tests test-contract
 ```
 
-## Contract Tests
-
-Use contract tests (`t_contract_*.c`) to verify RFC alignment points.
-
-```bash
-cd postgres-pglite/native-tests
-make test-contract
-```
-
-These tests can fail while RFC alignment work is still in progress.
-
-## Environment Variables
-
-- `PGLITE_DIST_DIR`: Dist directory used for linking (Makefile) and runtime copy.
-- `PGLITE_NATIVE_DIST`: Runtime dist directory (overrides `PGLITE_DIST_DIR`).
-
-Example:
-
-```bash
-cd postgres-pglite/native-tests
-make test PGLITE_DIST_DIR=../dist
-```
+The [architecture review](../pglite-native/docs/architecture.md) describes the runtime contract. Run [upstream regression SQL](../pglite-native/docs/regress-known-failures.md), [bindings](../bindings/README.md) and the optional `./build.sh vector` check separately. Use a dedicated checkout for `./build.sh sanitize`.

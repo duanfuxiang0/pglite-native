@@ -7,7 +7,11 @@
 #include <strings.h>
 #include <stdbool.h>
 
+/* A signalfd requires SIGURG to be blocked on every host thread. Use
+ * PostgreSQL's self-pipe implementation in a multithreaded host. */
 #define WAIT_USE_POLL 1
+
+#if !defined(PGLITE_NATIVE_BUILD)
 
 #define HAVE_LINUX_EIDRM_BUG
 /*
@@ -17,6 +21,7 @@
  * filesystems, because those don't support O_DIRECT.
  */
 #define PLATFORM_DEFAULT_WAL_SYNC_METHOD	WAL_SYNC_METHOD_FDATASYNC
+#endif
 
 // force the name used with --single
 #if !defined(WASM_USERNAME)
@@ -41,7 +46,9 @@
 // #define COPY_INTERNAL
 #define COPY_OFF
 #define PGDLLIMPORT
+#ifndef PGLITE_NATIVE_BUILD
 #define PG_FORCE_DISABLE_INLINE
+#endif
 
 #if defined(PGLITE_NATIVE_BUILD)
 #define PGLITE_NATIVE_DSM_OPTS \
@@ -136,6 +143,7 @@ extern int pgl_pclose(FILE *stream);
  * known to try "locale -a" from collationcmds.c when in initdb.
  *
  */
+#if !defined(PGLITE_NATIVE_BUILD)
 #if defined(PG_FD)
 #include <string.h>  // strlen
 #include <unistd.h> // access+F_OK
@@ -176,6 +184,7 @@ wasm_OpenPipeStream(const char *command, const char *mode) {
 #else
 #   define OpenPipeStream(cmd, mode) wasm_OpenPipeStream(cmd, mode)
 #endif
+#endif /* !PGLITE_NATIVE_BUILD */
 
 
 
@@ -186,7 +195,7 @@ wasm_OpenPipeStream(const char *command, const char *mode) {
  *  handle pg_shmem.c special case
  */
 
-#if defined(PG_SHMEM)
+#if defined(PG_SHMEM) && !defined(PGLITE_NATIVE_BUILD)
 #include <stdio.h>  // print
 #include <stdlib.h> // malloc
 #include <unistd.h> // SC_

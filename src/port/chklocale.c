@@ -25,6 +25,10 @@
 
 #include "mb/pg_wchar.h"
 
+#if defined(PGLITE_NATIVE_BUILD) && defined(__APPLE__)
+#include <xlocale.h>
+#endif
+
 
 /*
  * This table needs to recognize all the CODESET spellings for supported
@@ -311,14 +315,29 @@ pg_get_encoding_from_locale(const char *ctype, bool write_message)
 	/* Get the CODESET property, and also LC_CTYPE if not passed in */
 	if (ctype)
 	{
+#ifdef PGLITE_NATIVE_BUILD
+		locale_t	loc;
+#else
 		char	   *save;
 		char	   *name;
+#endif
 
 		/* If locale is C or POSIX, we can allow all encodings */
 		if (pg_strcasecmp(ctype, "C") == 0 ||
 			pg_strcasecmp(ctype, "POSIX") == 0)
 			return PG_SQL_ASCII;
 
+#ifdef PGLITE_NATIVE_BUILD
+		/* nl_langinfo() follows the calling thread's locale. Inspect the
+		 * requested one directly, without changing process LC_CTYPE. */
+		loc = newlocale(LC_CTYPE_MASK, ctype, (locale_t) 0);
+		if (!loc)
+			return -1;
+		sys = nl_langinfo_l(CODESET, loc);
+		if (sys)
+			sys = strdup(sys);
+		freelocale(loc);
+#else
 		save = setlocale(LC_CTYPE, NULL);
 		if (!save)
 			return -1;			/* setlocale() broken? */
@@ -344,6 +363,7 @@ pg_get_encoding_from_locale(const char *ctype, bool write_message)
 
 		setlocale(LC_CTYPE, save);
 		free(save);
+#endif
 	}
 	else
 	{

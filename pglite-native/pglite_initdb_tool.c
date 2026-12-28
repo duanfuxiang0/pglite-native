@@ -61,11 +61,9 @@ run_single_feed(const char *prefix, const char *dbname, const char *feed)
 }
 
 static int
-run_initdb(const char *prefix, const char *dbname)
+run_initdb(const char *self, const char *prefix, const char *dbname)
 {
 	const char *feed;
-	char self[PATH_MAX];
-	ssize_t n;
 
 	if (pgl_native_startup(prefix, dbname) != 0)
 		return 1;
@@ -85,11 +83,6 @@ run_initdb(const char *prefix, const char *dbname)
 		return 1;
 
 
-	n = readlink("/proc/self/exe", self, sizeof(self) - 1);
-	if (n <= 0)
-		return 1;
-	self[n] = '\0';
-
 	execl(self, self, "--single-feed", prefix, dbname, feed, (char *) NULL);
 	return 1;
 }
@@ -98,7 +91,14 @@ int
 main(int argc, char **argv)
 {
 	if (argc == 4 && strcmp(argv[1], "--initdb") == 0)
-		return run_initdb(argv[2], argv[3]);
+		{
+			char *self = realpath(argv[0], NULL);
+			if (self == NULL)
+				return 1;
+			if (!getenv("PGLITE_DEBUG"))
+				(void) freopen("/dev/null", "w", stdout);
+			return run_initdb(self, argv[2], argv[3]);
+		}
 
 	if (argc == 5 && strcmp(argv[1], "--single-feed") == 0)
 		return run_single_feed(argv[2], argv[3], argv[4]);

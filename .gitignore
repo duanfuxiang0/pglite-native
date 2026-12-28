@@ -58,6 +58,14 @@ pglite.data
 pglite.js
 pglite.html
 *.map
+!/pglite-native/pglite.map
+!/bindings/**/*.js
+**/__pycache__/
+/bindings/build/
+/bindings/rust/target/
+/bindings/zig/.zig-cache/
+/bindings/zig/zig-out/
+/native-build.config
 pglite-wasm/excluded.imports
 
 # pglite-native local build/release artifacts and reference checkouts

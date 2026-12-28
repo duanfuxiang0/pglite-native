@@ -76,7 +76,7 @@ main(void)
 
 		snprintf(sockpath, sizeof(sockpath), "%s/.s.PGSQL.55520", sockdir);
 		wire = malloc(PATH_MAX + 32);
-		snprintf(wire, PATH_MAX + 32, "%s/bin/pglite-wire", prefix);
+		snprintf(wire, PATH_MAX + 32, "%s/bin/pglite-wire", tu_dist_dir());
 		execl(wire, wire, prefix, sockpath, (char *) NULL);
 		_exit(127);
 	}

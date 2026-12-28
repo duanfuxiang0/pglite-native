@@ -1,7 +1,11 @@
 # env var name to use in place of LD_LIBRARY_PATH
 ld_library_path_var = DYLD_LIBRARY_PATH
 
-ifdef PGXS
+ifeq ($(PGLITE_BUILD_MODE),native)
+  # Two-level namespace matters: libSystem also exports hash_search and
+  # hash_create, with a different ABI from PostgreSQL's dynahash.
+  BE_DLLLIBS = -L$(libdir) -lpglite -Wl,-rpath,@loader_path/..
+else ifdef PGXS
   BE_DLLLIBS = -bundle_loader $(bindir)/postgres
 else
   BE_DLLLIBS = -bundle_loader $(top_builddir)/src/backend/postgres

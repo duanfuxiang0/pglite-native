@@ -27,7 +27,6 @@ int pgl_native_embedded_alive(void);
 void pgl_native_embedded_debug_kill(void);
 int pgl_native_wire_stop(void);
 int pgl_native_embedded_cancel(void);
-void pgl_native_embedded_restore_host_signals(void);
 int EMSCRIPTEN_KEEPALIVE pgl_native_initdb_if_needed(void);
 int EMSCRIPTEN_KEEPALIVE pgl_native_start_backend(const char *dbname);
 int EMSCRIPTEN_KEEPALIVE pgl_run_sql_stream(FILE *stream, const char *dbname, const char *username);

@@ -302,7 +302,9 @@ InitializeLatchSupport(void)
 	ReserveExternalFD();
 	ReserveExternalFD();
 
+#ifndef PGLITE_NATIVE_BUILD
 	pqsignal(SIGURG, latch_sigurg_handler);
+#endif
 #endif
 
 #ifdef WAIT_USE_SIGNALFD
@@ -363,7 +365,7 @@ InitializeLatchWaitSet(void)
 void
 ShutdownLatchSupport(void)
 {
-#if defined(WAIT_USE_POLL)
+#if defined(WAIT_USE_POLL) && !defined(PGLITE_NATIVE_BUILD)
 	pqsignal(SIGURG, SIG_IGN);
 #endif
 
@@ -1522,8 +1524,19 @@ WaitEventSetWait(WaitEventSet *set, long timeout,
 		 * this file. If -1 is returned, a timeout has occurred, if 0 we have
 		 * to retry, everything >= 1 is the number of returned events.
 		 */
+#ifdef PGLITE_NATIVE_BUILD
+		/* Wake the backend for its own deadline, leaving ITIMER_REAL
+		 * entirely under the embedding application's control. */
+		long		pglite_wait = pglite_timeout_limit(cur_timeout);
+
+		rc = WaitEventSetWaitBlock(set, pglite_wait,
+								   occurred_events, nevents - returned_events);
+		if (rc == -1 && pglite_timeout_poll() && set->latch)
+			rc = 0;			/* report the newly set latch above */
+#else
 		rc = WaitEventSetWaitBlock(set, cur_timeout,
 								   occurred_events, nevents - returned_events);
+#endif
 
 		if (set->latch &&
 			set->latch->maybe_sleeping)

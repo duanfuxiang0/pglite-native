@@ -51,6 +51,13 @@ main(void)
 			_exit(CHILD_BAD);
 		close(pipefd[0]);
 
+		char		pidfile[PATH_MAX + 32];
+
+		snprintf(pidfile, sizeof(pidfile), "%s/base/postmaster.pid", prefix);
+		if (tu_write_file(pidfile, "1234\n") != 0 ||
+			pglite_open(prefix, &cdb) != PGLITE_ERROR ||
+			unlink(pidfile) != 0)
+			_exit(CHILD_BAD);
 		if (pglite_open(prefix, &cdb) != PGLITE_SUCCESS)
 			_exit(CHILD_BAD);
 		if (pglite_connect(cdb, &cc) != PGLITE_SUCCESS)
@@ -91,7 +98,9 @@ main(void)
 		tu_assert(db2 == NULL, "no handle from failed reopen");
 	}
 
-	/* postmaster.pid must be gone (checkpoint ran). */
+	pglite_disconnect(&conn);
+
+	/* The initdb helper must have released its standalone lock. */
 	{
 		char		lock_path[PATH_MAX + 32];
 

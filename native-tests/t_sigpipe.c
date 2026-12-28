@@ -54,9 +54,9 @@ main(void)
 			  PGLITE_SUCCESS, "query");
 	pglite_destroy_result(&result);
 
-	/* While open the backend owns SIGPIPE (SIG_IGN): no host delivery. */
+	/* A host SIGPIPE handler stays active while the backend runs. */
 	raise(SIGPIPE);
-	tu_assert(pipe_count == 0, "backend owns SIGPIPE while open");
+	tu_assert(pipe_count == 1, "host owns SIGPIPE while open");
 
 	/* Kill the backend; FE writes must fail cleanly, not via SIGPIPE. */
 	pgl_native_embedded_debug_kill();
@@ -67,14 +67,15 @@ main(void)
 	if (error)
 		pglite_free_error(error);
 	error = NULL;
-	tu_assert(pipe_count == 0, "no SIGPIPE delivered by FE write");
+	tu_assert(pipe_count == 1, "no SIGPIPE delivered by FE write");
 
 	/* Shutdown from BROKEN still works. */
+	pglite_disconnect(&conn);
 	tu_assert(pglite_shutdown(&db) == PGLITE_SUCCESS, "shutdown");
 
 	/* Host handler is restored once the backend is gone. */
 	raise(SIGPIPE);
-	tu_assert(pipe_count == 1, "host SIGPIPE handler restored after shutdown");
+	tu_assert(pipe_count == 2, "host SIGPIPE handler after shutdown");
 
 	tu_rm_rf(prefix);
 	return 0;

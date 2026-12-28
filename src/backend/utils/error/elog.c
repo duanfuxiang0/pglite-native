@@ -709,7 +709,6 @@ errsave_finish(struct Node *context, const char *filename, int lineno,
 	 */
 	if (edata->elevel >= ERROR)
 	{
-puts("#712");
 		errfinish(filename, lineno, funcname);
 		pg_unreachable();
 	}

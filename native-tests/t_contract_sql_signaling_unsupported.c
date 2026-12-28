@@ -1,5 +1,7 @@
 #include "test_util.h"
 
+#include <string.h>
+
 #include "pglite.h"
 
 static void
@@ -10,6 +12,8 @@ assert_unsupported(pglite_connection conn, const char *sql, const char *label)
 
 	tu_assert(pglite_query_ex(conn, sql, &result, &err) == PGLITE_ERROR, label);
 	tu_assert(result == NULL, "unsupported signaling call must not return result");
+	tu_assert(pglite_error_sqlstate(conn) &&
+			  strcmp(pglite_error_sqlstate(conn), "0A000") == 0, "feature unsupported");
 	if (err)
 		pglite_free_error(err);
 }
@@ -41,8 +45,13 @@ main(void)
 					   "SELECT pg_terminate_backend(pg_backend_pid(), 0);",
 					   "pg_terminate_backend must be explicit unsupported");
 
+	assert_unsupported(conn, "SELECT pg_reload_conf()", "no postmaster to reload");
+	assert_unsupported(conn, "SELECT pg_rotate_logfile()", "no logging collector");
+	assert_unsupported(conn, "SELECT pg_promote()", "no standby to promote");
+	tu_assert(pglite_query(conn, "SELECT 1", NULL) == PGLITE_SUCCESS, "still usable");
+
 	pglite_disconnect(&conn);
-	pglite_close(&db);
+	tu_assert(pglite_shutdown(&db) == PGLITE_SUCCESS, "shutdown before cleanup");
 	tu_rm_rf(prefix);
 	return 0;
 }

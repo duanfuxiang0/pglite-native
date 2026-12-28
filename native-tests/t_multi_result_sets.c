@@ -75,7 +75,7 @@ main(void)
 	tu_assert(st.row_index == 3, "expected 3 row callbacks");
 
 	pglite_disconnect(&conn);
-	pglite_close(&db);
+	tu_assert(pglite_shutdown(&db) == PGLITE_SUCCESS, "shutdown before cleanup");
 
 	tu_rm_rf(prefix);
 	return 0;

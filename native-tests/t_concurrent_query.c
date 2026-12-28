@@ -13,6 +13,7 @@ typedef struct ConcurrentState
 	pthread_mutex_t mutex;
 	pthread_cond_t cond;
 	int callback_entered;
+	int exec_done;
 
 	pglite_state thread_a_state;
 	pglite_state thread_b_state;
@@ -57,6 +58,12 @@ thread_a_exec(void *arg)
 		st,
 		&err);
 
+	/* Wake B even if the query failed before the first callback. */
+	pthread_mutex_lock(&st->mutex);
+	st->exec_done = 1;
+	pthread_cond_broadcast(&st->cond);
+	pthread_mutex_unlock(&st->mutex);
+
 	if (err)
 		pglite_free_error(err);
 
@@ -71,7 +78,7 @@ thread_b_query(void *arg)
 	char *err = NULL;
 
 	pthread_mutex_lock(&st->mutex);
-	while (!st->callback_entered)
+	while (!st->callback_entered && !st->exec_done)
 		pthread_cond_wait(&st->cond, &st->mutex);
 	pthread_mutex_unlock(&st->mutex);
 
@@ -125,7 +132,7 @@ main(void)
 	pthread_mutex_destroy(&st.mutex);
 
 	pglite_disconnect(&conn);
-	pglite_close(&db);
+	tu_assert(pglite_shutdown(&db) == PGLITE_SUCCESS, "shutdown before cleanup");
 	tu_rm_rf(prefix);
 	return 0;
 }

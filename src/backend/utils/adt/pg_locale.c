@@ -81,6 +81,10 @@
 #include <shlwapi.h>
 #endif
 
+#ifdef PGLITE_NATIVE_BUILD
+#include "pglite-locale.h"
+#endif
+
 /* Error triggered for locale-sensitive subroutines */
 #define		PGLOCALE_SUPPORT_ERROR(provider) \
 	elog(ERROR, "unsupported collprovider for %s: %c", __func__, provider)
@@ -295,6 +299,10 @@ pg_perm_setlocale(int category, const char *locale)
 			return NULL;		/* keep compiler quiet */
 	}
 
+#ifdef PGLITE_NATIVE_BUILD
+	if (native_locale)
+		return result;
+#endif
 	if (setenv(envvar, result, 1) != 0)
 		return NULL;
 

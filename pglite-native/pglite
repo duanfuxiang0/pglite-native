@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Convenience shell for a private, one-client database. No TCP listener.
+set -euo pipefail
+if [[ $# == 0 || $1 == --help || $1 == -h ]]; then
+    echo 'Usage: pglite DATA_DIR [-c SQL | -f FILE]'
+    exit 0
+fi
+data=$1
+shift
+if (( $# != 0 )) && { (( $# != 2 )) || [[ $1 != -c && $1 != -f ]]; }; then
+    echo 'Expected -c SQL or -f FILE' >&2
+    exit 2
+fi
+bin=$(cd "$(dirname "$0")" && pwd -P)
+export PGLITE_NATIVE_DIST="$(dirname "$bin")"
+unset PGHOST PGHOSTADDR PGPORT PGUSER PGDATABASE PGSERVICE PGSERVICEFILE PGOPTIONS
+socket_dir=$(mktemp -d /tmp/pglite-shell-XXXXXX)
+pid=
+cleanup() {
+    if [[ -n "$pid" ]]; then
+        kill -TERM "$pid" 2>/dev/null || true
+        wait "$pid" || true
+    fi
+    rm -rf "$socket_dir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+"$bin/pglite-wire" "$data" "$socket_dir/.s.PGSQL.55444" >"$socket_dir/ready" &
+pid=$!
+for ((i=0; i<1200; ++i)); do
+    if grep -q '^READY ' "$socket_dir/ready" 2>/dev/null; then
+        "$bin/psql" -X -v ON_ERROR_STOP=1 -h "$socket_dir" -p 55444 \
+            -U postgres -d "${PGLITE_DATABASE:-postgres}" "$@"
+        exit $?
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+        echo 'Could not start embedded PostgreSQL' >&2
+        exit 1
+    fi
+    sleep 0.05
+done
+echo 'Timed out waiting for embedded PostgreSQL' >&2
+exit 1

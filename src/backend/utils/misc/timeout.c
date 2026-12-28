@@ -14,6 +14,7 @@
  */
 #include "postgres.h"
 
+#include <limits.h>
 #include <sys/time.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,7 +68,12 @@ static timeout_params *volatile active_timeouts[MAX_TIMEOUTS];
  *
  * We leave this "false" when we're not expecting interrupts, just in case.
  */
+#ifdef PGLITE_NATIVE_BUILD
+volatile sig_atomic_t pglite_alarm_enabled = false;
+#define alarm_enabled pglite_alarm_enabled
+#else
 static volatile sig_atomic_t alarm_enabled = false;
+#endif
 
 #define disable_alarm() (alarm_enabled = false)
 #define enable_alarm()	(alarm_enabled = true)
@@ -243,6 +249,15 @@ enable_timeout(TimeoutId id, TimestampTz now, TimestampTz fin_time,
 static void
 schedule_alarm(TimestampTz now)
 {
+#ifdef PGLITE_NATIVE_BUILD
+	/* A process timer would deliver SIGALRM to the host, possibly on an
+	 * unrelated thread. Only the backend thread may run timeout handlers. */
+	if (num_active_timeouts > 0)
+	{
+		signal_due_at = active_timeouts[0]->fin_time;
+		enable_alarm();
+	}
+#else
 	if (num_active_timeouts > 0)
 	{
 		struct itimerval timeval;
@@ -381,6 +396,7 @@ schedule_alarm(TimestampTz now)
 			elog(FATAL, "could not enable SIGALRM timer: %m");
 		}
 	}
+#endif
 }
 
 
@@ -523,9 +539,34 @@ InitializeTimeouts(void)
 
 	all_timeouts_initialized = true;
 
+#ifndef PGLITE_NATIVE_BUILD
 	/* Now establish the signal handler */
 	pqsignal(SIGALRM, handle_sig_alarm);
+#endif
 }
+
+#ifdef PGLITE_NATIVE_BUILD
+long
+pglite_timeout_limit(long timeout)
+{
+	int64		remaining;
+
+	if (!alarm_enabled)
+		return timeout;
+	remaining = signal_due_at - GetCurrentTimestamp();
+	remaining = remaining <= 0 ? 0 : Min((remaining + 999) / 1000, INT_MAX);
+	return timeout < 0 || remaining < timeout ? (long) remaining : timeout;
+}
+
+bool
+pglite_timeout_poll(void)
+{
+	if (!alarm_enabled || GetCurrentTimestamp() < signal_due_at)
+		return false;
+	handle_sig_alarm(SIGALRM);
+	return true;
+}
+#endif
 
 /*
  * Register a timeout reason

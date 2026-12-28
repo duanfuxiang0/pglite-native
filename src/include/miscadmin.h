@@ -109,7 +109,16 @@ extern PGDLLIMPORT volatile uint32 CritSectionCount;
 extern void ProcessInterrupts(void);
 
 /* Test whether an interrupt is pending */
-#ifndef WIN32
+#if defined(PGLITE_NATIVE_BUILD) && !defined(FRONTEND)
+/* Native timeouts use backend safe points and readiness waits. In the
+ * common case (no pending timer), this costs a flag read, not a clock call. */
+extern PGDLLIMPORT volatile sig_atomic_t pglite_alarm_enabled;
+extern bool pglite_timeout_poll(void);
+extern long pglite_timeout_limit(long timeout);
+#define INTERRUPTS_PENDING_CONDITION() \
+	((unlikely(pglite_alarm_enabled) ? (void) pglite_timeout_poll() : (void) 0), \
+	 unlikely(InterruptPending))
+#elif !defined(WIN32)
 #define INTERRUPTS_PENDING_CONDITION() \
 	(unlikely(InterruptPending))
 #else

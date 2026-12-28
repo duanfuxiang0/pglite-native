@@ -1,5 +1,7 @@
 # PGlite 架构对比调研报告：pglite-native（我们） vs 上游 PGlite vs Oliphaunt
 
+> 历史文档，保留当时的设计和测试结论。当前行为以[架构审查](architecture.md)和[回归记录](regress-known-failures.md)为准。
+
 > 调研日期：2026-11-29（同日追加 Oliphaunt 深读）
 > 本地代码：`~/pglite`（fork of electric-sql/pglite），其中 `postgres-pglite/` 是 electric-sql/postgres-pglite 的 fork
 > 上游 PGlite：GitHub clone 因网络失败，改用 GitHub API + raw 拉取 main 分支材料（原始材料未入库）

@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "pglite-protocol.h"
 
@@ -96,6 +97,13 @@ main(void)
 
 	tu_assert(pglite_protocol_open(prefix, "template1", &conn) == 0,
 			  "pglite_protocol_open");
+
+	char descriptor[PATH_MAX + 32];
+	pglite_database db = NULL;
+
+	snprintf(descriptor, sizeof(descriptor), "%s/pglite.json", prefix);
+	tu_assert(access(descriptor, F_OK) == 0, "protocol API creates a managed root");
+	tu_assert(pglite_open(prefix, &db) == PGLITE_ERROR, "same root already active");
 
 	memset(&st, 0, sizeof(st));
 	tu_assert(pglite_protocol_query(conn, "SELECT 1 + 1 AS sum;",
@@ -200,6 +208,9 @@ main(void)
 			  "value after recovery");
 
 	tu_assert(pglite_protocol_close(&conn) == 0, "pglite_protocol_close");
+	tu_assert(pglite_protocol_open(prefix, "template1", &conn) != 0 && !conn,
+			  "protocol close is terminal");
+	tu_assert(pglite_open(prefix, &db) == PGLITE_ERROR, "high-level open also refused");
 	tu_rm_rf(prefix);
 	return 0;
 }

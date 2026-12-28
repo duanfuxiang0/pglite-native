@@ -1169,7 +1169,7 @@ char *
 pg_fe_getusername(uid_t user_id, PQExpBuffer errorMessage)
 {
 	char	   *result = NULL;
-#if !defined(__PGLITE__)
+#if !defined(__PGLITE__) || defined(PGLITE_NATIVE_BUILD)
 	const char *name = NULL;
 
 #ifdef WIN32

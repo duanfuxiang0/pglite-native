@@ -72,7 +72,7 @@ main(void)
 			  "legacy /tmp initdb.single.txt unchanged");
 
 	pglite_disconnect(&conn);
-	pglite_close(&db);
+	tu_assert(pglite_shutdown(&db) == PGLITE_SUCCESS, "shutdown before cleanup");
 	tu_rm_rf(prefix);
 	remove(legacy_boot);
 	remove(legacy_single);

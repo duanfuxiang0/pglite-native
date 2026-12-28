@@ -159,8 +159,8 @@ void interactive_file() {
 static const char *
 pgl_single_argv_dbname(int single_argc, char *single_argv[])
 {
-    if (single_argc <= 0 || single_argv == NULL)
-        return "";
+	if (single_argc <= 0 || single_argv == NULL)
+		return "";
 
 	if (single_argv[single_argc - 1] == NULL)
 		return "";
@@ -404,12 +404,12 @@ pgl_run_single_user_session_internal(int single_argc, char *single_argv[],
 		if (am_walsender)
 			InitWalSender();
 
-			if (whereToSendOutput != DestRemote)
-				whereToSendOutput = DestDebug;
+		if (whereToSendOutput != DestRemote)
+			whereToSendOutput = DestDebug;
 
-			if (whereToSendOutput == DestDebug &&
-				pglite_debug_enabled_runtime())
-				printf("\nPostgreSQL stand-alone backend %s\n", PG_VERSION);
+		if (whereToSendOutput == DestDebug &&
+			pglite_debug_enabled_runtime())
+			printf("\nPostgreSQL stand-alone backend %s\n", PG_VERSION);
 
 		/*
 		 * Create the memory context we will use in the main loop.

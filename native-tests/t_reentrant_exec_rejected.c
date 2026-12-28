@@ -68,7 +68,7 @@ main(void)
 	tu_assert(st.inner_failed == 1, "inner exec rejected while hook active");
 
 	pglite_disconnect(&conn);
-	pglite_close(&db);
+	tu_assert(pglite_shutdown(&db) == PGLITE_SUCCESS, "shutdown before cleanup");
 	tu_rm_rf(prefix);
 	return 0;
 }

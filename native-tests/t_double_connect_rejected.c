@@ -23,7 +23,7 @@ main(void)
 	tu_assert(pglite_connect(db, &conn2) == PGLITE_SUCCESS, "connect succeeds after disconnect");
 
 	pglite_disconnect(&conn2);
-	pglite_close(&db);
+	tu_assert(pglite_shutdown(&db) == PGLITE_SUCCESS, "shutdown before cleanup");
 	tu_rm_rf(prefix);
 	return 0;
 }

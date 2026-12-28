@@ -70,7 +70,7 @@ ProcessStartupPacket(Port *port, bool ssl_done, bool gss_done) {
 
 const char *
 select_default_timezone(const char *share_path) {
-    fprintf(stderr, "# 95:" __FILE__ " select_default_timezone(%s): STUB\n", share_path);
+	(void) share_path;
 	return getenv("TZ");
 }
 

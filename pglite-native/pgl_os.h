@@ -35,7 +35,8 @@ FILE *pgl_popen(const char *command, const char *type) {
 			fprintf(stderr, "# popen[%s] (BOOT) failed: pipe path unset\n", command);
 			return NULL;
 		}
-        fprintf(stderr,"# popen[%s] (BOOT)\n", command);
+		if (pglite_debug_enabled_runtime())
+			fprintf(stderr,"# popen[%s] (BOOT)\n", command);
         IDB_PIPE_FP = fopen( IDB_PIPE_BOOT, "w");
         IDB_STAGE = 1;
     } else {
@@ -43,7 +44,8 @@ FILE *pgl_popen(const char *command, const char *type) {
 			fprintf(stderr, "# popen[%s] (SINGLE) failed: pipe path unset\n", command);
 			return NULL;
 		}
-        fprintf(stderr,"# popen[%s] (SINGLE)\n", command);
+		if (pglite_debug_enabled_runtime())
+			fprintf(stderr,"# popen[%s] (SINGLE)\n", command);
         IDB_PIPE_FP = fopen( IDB_PIPE_SINGLE, "w");
         IDB_STAGE = 2;
     }
@@ -55,9 +57,9 @@ FILE *pgl_popen(const char *command, const char *type) {
 
 int
 pgl_pclose(FILE *stream) {
-    if (IDB_STAGE==1)
+	if (pglite_debug_enabled_runtime() && IDB_STAGE==1)
         fprintf(stderr,"# pg_pclose(%s) 133:" __FILE__ "\n" , IDB_PIPE_BOOT);
-    if (IDB_STAGE==2)
+	if (pglite_debug_enabled_runtime() && IDB_STAGE==2)
         fprintf(stderr,"# pg_pclose(%s) 135:" __FILE__ "\n" , IDB_PIPE_SINGLE);
 
     if (IDB_PIPE_FP) {

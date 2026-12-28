@@ -1216,6 +1216,11 @@ test_config_settings(void)
 static bool
 test_specific_config_settings(int test_conns, int test_buffs)
 {
+#if defined(PGL_INITDB_MAIN) && defined(PGLITE_NATIVE_BUILD)
+	/* No external postgres --check binary. Use a modest single-backend
+	 * profile and let real startup validate the shared memory allocation. */
+	return test_conns <= 25 && test_buffs <= 2048;
+#else
 	PQExpBufferData cmd;
 	_stringlist *gnames,
 			   *gvalues;
@@ -1259,6 +1264,7 @@ test_specific_config_settings(int test_conns, int test_buffs)
 	termPQExpBuffer(&cmd);
 
 	return (status == 0);
+#endif
 }
 
 /*
@@ -1730,16 +1736,14 @@ static void
 setup_run_file(FILE *cmdfd, const char *filename)
 {
 	char	  **lines;
-int count=0;
+
 	lines = readfile(filename);
 	for (char **line = lines; *line != NULL; line++)
 	{
 		PG_CMD_PUTS(*line);
 		free(*line);
-        count ++ ;
 	}
 	PG_CMD_PUTS("\n\n");
-fprintf(stderr, "# 1733: --------------------------------- added %s, %d lines\n", filename, count);
 
 	free(lines);
 }
@@ -2644,6 +2648,11 @@ setup_pgdata(void)
 void
 setup_bin_paths(const char *argv0)
 {
+#if defined(PGL_INITDB_MAIN) && defined(PGLITE_NATIVE_BUILD)
+	/* The running helper is our backend, and anchors the installed share/. */
+	if (strlcpy(backend_exec, argv0, sizeof(backend_exec)) >= sizeof(backend_exec))
+		pg_fatal("path to pglite-initdb is too long");
+#else
 	int			ret;
 
 	if ((ret = find_other_exec(argv0, "postgres", PG_BACKEND_VERSIONSTR,
@@ -2667,6 +2676,7 @@ setup_bin_paths(const char *argv0)
 					 "postgres", full_path, progname);
 	}
 
+#endif
 	/* store binary directory */
 	strcpy(bin_path, backend_exec);
 	*last_dir_separator(bin_path) = '\0';
@@ -3185,9 +3195,13 @@ pgl_initdb_main() {
     pgdata = strcat_alloc("--pgdata=", (const char *)PGDATA);
 
     char *argv[] = {
+#ifdef PGLITE_NATIVE_BUILD
+		g_argv[0],
+#else
         strcat_alloc((const char *)PREFIX,"/bin/initdb"),
+#endif
         "--wal-segsize=1",
-        "--allow-group-access", "--no-sync",
+		"--auth=trust", "--no-sync",
         "-E", "UTF8",
     "--locale=C.UTF-8", "--locale-provider=libc",
         "-U", WASM_USERNAME,
@@ -3264,7 +3278,6 @@ main(int argc, char *argv[]) {
 	setvbuf(stdout, NULL, PG_IOLBF, 0);
 #if defined(PGL_INITDB_MAIN)
     progname = get_progname(argv[0]);
-printf("# 3245:" __FILE__ " calling pg_initdb_main for %s\n", progname);
     MemoryContextInit();
     pg_logging_init(progname);
 #else

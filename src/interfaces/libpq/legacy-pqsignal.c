@@ -36,7 +36,7 @@
  * is to ensure that no in-tree code accidentally calls this version.)
  */
 #undef pqsignal
-#if !defined(__PGLITE__)
+#if !defined(__PGLITE__) || defined(PGLITE_NATIVE_BUILD)
 extern pqsigfunc pqsignal(int signo, pqsigfunc func);
 pqsigfunc
 pqsignal(int signo, pqsigfunc func)

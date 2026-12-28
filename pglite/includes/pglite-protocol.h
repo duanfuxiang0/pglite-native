@@ -32,6 +32,12 @@ typedef int (*pglite_protocol_row_callback)(
     const int32_t *lengths,
     const int16_t *formats);
 
+/*
+ * Owns a managed root for this process, just like pglite_open + connect.
+ * Serialize calls externally, including callbacks. Do not mix with the
+ * high-level session API. Closing this connection is terminal. Connections
+ * from pglite_protocol_attach_fd() instead own only their socket.
+ */
 PGLITE_API int pglite_protocol_open(const char *path,
                                     const char *dbname,
                                     pglite_protocol_conn **out_conn);

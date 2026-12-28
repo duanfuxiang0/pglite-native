@@ -55,6 +55,12 @@
 #include "pg_config_manual.h"	/* must be after pg_config.h */
 #include "pg_config_os.h"		/* must be before any system header files */
 
+#ifdef PGLITE_NATIVE_BUILD
+/* Keep the operating system's real PostgreSQL port and layer on the
+ * embedded entry points shared with PGlite. */
+#include "port/wasm_common.h"
+#endif
+
 /* System header files that should be available everywhere in Postgres */
 #include <stdio.h>
 #include <stdlib.h>

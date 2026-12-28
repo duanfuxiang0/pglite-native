@@ -81,9 +81,8 @@ extern void ProcessClientWriteInterrupt(bool blocked);
 
 extern void process_postgres_switches(int argc, char *argv[],
 									  GucContext ctx, const char **dbname);
-extern void PostgresSingleUserMain(int argc, char *argv[],
-								   const char *username) pg_attribute_noreturn();
 #if defined(PGLITE_NATIVE_BUILD)
+extern void PostgresSingleUserMain(int argc, char *argv[], const char *username);
 /*
  * The embedded backend's PostgresMain returns on client Terminate so that
  * pgl_embedded_backend_main() can checkpoint and release shared memory.
@@ -93,6 +92,8 @@ extern void PostgresSingleUserMain(int argc, char *argv[],
 extern void PostgresMain(const char *dbname,
 						 const char *username);
 #else
+extern void PostgresSingleUserMain(int argc, char *argv[],
+								   const char *username) pg_attribute_noreturn();
 extern void PostgresMain(const char *dbname,
 						 const char *username) pg_attribute_noreturn();
 #endif

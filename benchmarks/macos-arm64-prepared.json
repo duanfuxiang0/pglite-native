@@ -1,0 +1,109 @@
+{
+  "statements": "reuse",
+  "system": "Darwin",
+  "arch": "arm64",
+  "median": {
+    "pg": {
+      "open_ms": 832.72,
+      "insert_ms": 81.833,
+      "batch_ms": 6.205,
+      "lookup_us": 18.1954,
+      "sum_us": 248.21,
+      "reopen_ms": 7.544
+    },
+    "sqlite": {
+      "open_ms": 2.612,
+      "insert_ms": 3.379,
+      "batch_ms": 1.259,
+      "lookup_us": 3.3326,
+      "sum_us": 85.42,
+      "reopen_ms": 2.868
+    }
+  },
+  "runs": {
+    "pg": [
+      {
+        "open_ms": 981.773,
+        "insert_ms": 120.995,
+        "batch_ms": 7.826,
+        "lookup_us": 36.433,
+        "sum_us": 356.5,
+        "reopen_ms": 10.683
+      },
+      {
+        "open_ms": 832.72,
+        "insert_ms": 72.326,
+        "batch_ms": 6.205,
+        "lookup_us": 17.939,
+        "sum_us": 249.05,
+        "reopen_ms": 7.048
+      },
+      {
+        "open_ms": 782.715,
+        "insert_ms": 81.833,
+        "batch_ms": 5.729,
+        "lookup_us": 18.1954,
+        "sum_us": 245.3,
+        "reopen_ms": 6.184
+      },
+      {
+        "open_ms": 847.124,
+        "insert_ms": 74.177,
+        "batch_ms": 6.006,
+        "lookup_us": 17.432,
+        "sum_us": 239.43,
+        "reopen_ms": 7.544
+      },
+      {
+        "open_ms": 760.079,
+        "insert_ms": 86.925,
+        "batch_ms": 7.533,
+        "lookup_us": 23.4514,
+        "sum_us": 248.21,
+        "reopen_ms": 7.939
+      }
+    ],
+    "sqlite": [
+      {
+        "open_ms": 23.606,
+        "insert_ms": 3.379,
+        "batch_ms": 2.083,
+        "lookup_us": 3.638,
+        "sum_us": 88.38,
+        "reopen_ms": 5.151
+      },
+      {
+        "open_ms": 2.876,
+        "insert_ms": 3.758,
+        "batch_ms": 2.527,
+        "lookup_us": 3.8296,
+        "sum_us": 115.66,
+        "reopen_ms": 2.868
+      },
+      {
+        "open_ms": 2.612,
+        "insert_ms": 2.339,
+        "batch_ms": 1.093,
+        "lookup_us": 3.3326,
+        "sum_us": 85.42,
+        "reopen_ms": 3.745
+      },
+      {
+        "open_ms": 2.413,
+        "insert_ms": 2.265,
+        "batch_ms": 1.191,
+        "lookup_us": 2.121,
+        "sum_us": 79.39,
+        "reopen_ms": 2.057
+      },
+      {
+        "open_ms": 1.883,
+        "insert_ms": 4.108,
+        "batch_ms": 1.259,
+        "lookup_us": 2.0862,
+        "sum_us": 76.05,
+        "reopen_ms": 2.529
+      }
+    ]
+  }
+}

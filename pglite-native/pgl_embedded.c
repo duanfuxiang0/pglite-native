@@ -1,20 +1,18 @@
 /*
- * pgl_embedded.c - embedded FE/BE protocol backend (Phase 1 prototype).
- *
- * Runs a real PostgreSQL PostgresMain() remote-protocol loop on a dedicated
- * pthread, talking to the host over a socketpair.  The host side speaks
- * ordinary FE/BE bytes; this is the foundation for extended protocol,
- * binary format, COPY, cancel and LISTEN/NOTIFY.
- *
- * For the first prototype the backend skips the StartupMessage/auth exchange
- * (the host is in-process and trusted) and emits AuthenticationOk before
- * entering PostgresMain(), matching the approach used by liboliphaunt.
+ * PostgreSQL's remote-protocol loop runs on a dedicated pthread with a
+ * private socketpair. The embedding application is trusted. We emit
+ * AuthenticationOk and enter PostgresMain without a network login.
+ * The opt-in Unix socket bridge below relays one client at a time.
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +25,9 @@
 #include "storage/ipc.h"
 
 static const char *pgl_fsync_setting(void);
+static const char *pgl_log_min_messages_setting(void);
+extern bool pglite_enter_locale(void);
+extern void pglite_leave_locale(void);
 
 typedef struct PglEmbeddedArgs
 {
@@ -39,26 +40,11 @@ typedef struct PglEmbeddedArgs
 static pthread_t pgl_embedded_thread;
 static int	pgl_embedded_host_sock = -1;
 static bool pgl_embedded_started = false;
-static volatile sig_atomic_t pgl_embedded_exited = 0;
+/* PG process globals cannot be initialized twice, even after a failed boot. */
+static bool pgl_embedded_ever_started = false;
+static _Atomic int pgl_embedded_exited = 0;
 
-/*
- * Signals owned by PostgresMain that an embedded host may also use.  Save the
- * host's dispositions before starting the backend and restore them once the
- * backend has installed its own handlers.
- *
- * SIGALRM is intentionally not in this list: statement_timeout still uses
- * Postgres' SIGALRM-based timeout machinery.  SIGPIPE is left ignored by PG.
- */
-static const int pgl_host_signals[] = {
-	SIGUSR1, SIGUSR2, SIGINT, SIGTERM, SIGHUP, SIGCHLD, SIGPIPE
-};
-#define PGL_HOST_SIGNAL_COUNT (sizeof(pgl_host_signals) / sizeof(pgl_host_signals[0]))
-
-static struct sigaction pgl_saved_signal_actions[PGL_HOST_SIGNAL_COUNT];
-static bool pgl_signals_saved = false;
-
-static volatile sig_atomic_t pgl_wire_running = 0;
-static int pgl_wire_listen_fd = -1;
+static _Atomic int pgl_wire_listen_fd = -1;
 static pthread_t pgl_wire_accept_thread;
 static int pgl_wire_accept_thread_valid = 0;
 static int pgl_wire_stop_pipe[2] = {-1, -1};
@@ -81,6 +67,8 @@ pgl_embedded_backend_main(const char *dbname, const char *username, int sock)
 	argv[argc++] = (char *) PGDATA;
 	argv[argc++] = "-c";
 	argv[argc++] = (char *) pgl_fsync_setting();
+	argv[argc++] = "-c";
+	argv[argc++] = (char *) pgl_log_min_messages_setting();
 
 	/*
 	 * Optional extra backend -c options (space separated "name=value"
@@ -107,11 +95,7 @@ pgl_embedded_backend_main(const char *dbname, const char *username, int sock)
 	}
 	argv[argc] = NULL;
 
-	/*
-	 * main.c normally sets MyProcPid before PostgresMain.  We are a library,
-	 * so do it here; signal handlers (including SIGALRM for timeouts) check
-	 * it against getpid().
-	 */
+	/* main.c normally sets these before entering PostgresMain. */
 	MyProcPid = getpid();
 	(void) set_stack_base();
 
@@ -142,9 +126,25 @@ pgl_embedded_backend_main(const char *dbname, const char *username, int sock)
 	if (!SelectConfigFiles(userDoption, progname))
 		return -1;
 
+	/* The directory lock and descriptor are bound to this exact path. */
+	if (strcmp(DataDir, PGDATA) != 0)
+		ereport(FATAL, (errmsg("embedded data_directory must match the managed root")));
 	checkDataDir();
+	/* PG resolves thousands of relative paths from DataDir. Never change
+	 * the application's working directory, even temporarily. */
+#if defined(__linux__)
+	if (unshare(CLONE_FS) != 0)
+		ereport(FATAL, (errmsg("could not isolate backend working directory: %m")));
 	ChangeToDataDir();
-	/* Phase 1 prototype: single in-process backend, no data-dir lock yet. */
+#elif defined(__APPLE__)
+	{
+		extern int pthread_chdir_np(const char *);
+		if (pthread_chdir_np(DataDir) != 0)
+			ereport(FATAL, (errmsg("could not enter backend working directory: %m")));
+	}
+#else
+#error "pglite-native needs a thread-local working directory"
+#endif
 	LocalProcessControlFile(false);
 
 	process_shared_preload_libraries();
@@ -198,15 +198,21 @@ pgl_embedded_thread_main(void *arg)
 
 	pglite_set_proc_exit_jump(&jmp, &exit_code);
 
-	if (sigsetjmp(jmp, 1) == 0)
+	if (!pglite_enter_locale())
+		args->rc = -1;
+	else if (sigsetjmp(jmp, 1) == 0)
 		args->rc = pgl_embedded_backend_main(args->dbname, args->username,
 											args->sock);
 	else
 		args->rc = exit_code;
 
 	pglite_clear_proc_exit_jump();
+	pglite_leave_locale();
 	pgl_embedded_exited = 1;
 	close(args->sock);
+	free((void *) args->dbname);
+	free((void *) args->username);
+	free(args);
 	return NULL;
 }
 
@@ -223,22 +229,25 @@ pgl_native_embedded_start(const char *prefix, const char *dbname)
 	PglEmbeddedArgs *args;
 	int			fds[2];
 
-	if (pgl_embedded_started)
+	if (pgl_embedded_ever_started)
 		return -1;
 	if (prefix == NULL || prefix[0] == '\0' || dbname == NULL)
 		return -1;
 
-	if (pgl_native_startup(prefix, dbname) != 0)
+	if (pgl_embedded_paths(prefix) != 0)
 		return -1;
 	if (pgl_native_run_initdb_helper(prefix, dbname) != 0)
 		return -1;
 
-	for (size_t i = 0; i < PGL_HOST_SIGNAL_COUNT; i++)
-		(void) sigaction(pgl_host_signals[i], NULL, &pgl_saved_signal_actions[i]);
-	pgl_signals_saved = true;
-
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0)
 		return -1;
+	if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 ||
+		fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0)
+	{
+		close(fds[0]);
+		close(fds[1]);
+		return -1;
+	}
 
 	args = (PglEmbeddedArgs *) malloc(sizeof(*args));
 	if (args == NULL)
@@ -264,8 +273,20 @@ pgl_native_embedded_start(const char *prefix, const char *dbname)
 
 	snprintf(pgl_embedded_dbname, sizeof(pgl_embedded_dbname), "%s", dbname);
 
-	if (pthread_create(&pgl_embedded_thread, NULL, pgl_embedded_thread_main,
-					   args) != 0)
+	pthread_attr_t attr;
+	int thread_rc = pthread_attr_init(&attr);
+
+	pgl_embedded_exited = 0;
+	if (thread_rc == 0)
+	{
+		/* macOS defaults to a 512 KiB pthread stack, below PG's limit. */
+		thread_rc = pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
+		if (thread_rc == 0)
+			thread_rc = pthread_create(&pgl_embedded_thread, &attr,
+									   pgl_embedded_thread_main, args);
+		pthread_attr_destroy(&attr);
+	}
+	if (thread_rc != 0)
 	{
 		free((void *) args->dbname);
 		free((void *) args->username);
@@ -276,8 +297,8 @@ pgl_native_embedded_start(const char *prefix, const char *dbname)
 	}
 
 	pgl_embedded_host_sock = fds[1];
+	pgl_embedded_ever_started = true;
 	pgl_embedded_started = true;
-	pgl_embedded_exited = 0;
 	return pgl_embedded_host_sock;
 }
 
@@ -324,16 +345,6 @@ pgl_native_embedded_cancel(void)
 	if (MyLatch != NULL)
 		SetLatch(MyLatch);
 	return 0;
-}
-
-void
-pgl_native_embedded_restore_host_signals(void)
-{
-	if (!pgl_signals_saved)
-		return;
-
-	for (size_t i = 0; i < PGL_HOST_SIGNAL_COUNT; i++)
-		(void) sigaction(pgl_host_signals[i], &pgl_saved_signal_actions[i], NULL);
 }
 
 /*
@@ -387,7 +398,7 @@ pgl_wire_guc_add(PglWireGucs *gucs, const char *name, const char *value)
  * user/database/replication are connection routing, not GUCs; "options"
  * carries -c name=value pairs.
  */
-static void
+static bool
 pgl_wire_parse_startup_gucs(const unsigned char *payload, size_t len,
 							PglWireGucs *gucs)
 {
@@ -402,16 +413,18 @@ pgl_wire_parse_startup_gucs(const unsigned char *payload, size_t len,
 
 		pos += klen + 1;
 		if (pos >= len)
-			break;
+			return false;
 		val = (const char *) payload + pos;
 		vlen = strnlen(val, len - pos);
+		if (vlen == len - pos)
+			return false;
 		pos += vlen + 1;
 
 		if (strcmp(key, "database") == 0)
 		{
-			snprintf(gucs->database, sizeof(gucs->database), "%.*s",
-					 (int) (vlen < sizeof(gucs->database) - 1 ?
-							vlen : sizeof(gucs->database) - 1), val);
+			if (vlen >= sizeof(gucs->database))
+				return false;
+			memcpy(gucs->database, val, vlen + 1);
 			continue;
 		}
 		if (strcmp(key, "user") == 0 || strcmp(key, "replication") == 0)
@@ -458,6 +471,7 @@ pgl_wire_parse_startup_gucs(const unsigned char *payload, size_t len,
 		}
 		pgl_wire_guc_add(gucs, key, val);
 	}
+	return pos + 1 == len && payload[pos] == 0;
 }
 
 static uint32_t
@@ -493,43 +507,56 @@ static int
 pgl_wire_reject_database(int fd, const char *dbname);
 
 static int
+pgl_wire_read_startup(int fd, unsigned char *out, size_t left)
+{
+	while (left)
+	{
+		struct pollfd fds[] = {{fd, POLLIN, 0}, {pgl_wire_stop_pipe[0], POLLIN, 0}};
+		int			ready = poll(fds, 2, 5000);
+		ssize_t		n;
+
+		if (ready < 0 && errno == EINTR)
+			continue;
+		if (ready <= 0 || fds[1].revents || !(fds[0].revents & POLLIN))
+			return -1;
+		n = read(fd, out, left);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return -1;
+		out += n;
+		left -= n;
+	}
+	return 0;
+}
+
+static int
 pgl_wire_startup(int fd, PglWireGucs *gucs)
 {
 	unsigned char header[4];
 	uint32_t	len;
 	unsigned char *payload;
-	unsigned char out[2048];
+	/* Four client-provided GUC values, plus the fixed status fields. */
+	unsigned char out[2048 + 4 * PGL_WIRE_GUC_VALUE];
 	uint32_t	off = 0;
 
-	if (read(fd, header, sizeof(header)) != (ssize_t) sizeof(header))
+	if (pgl_wire_read_startup(fd, header, sizeof(header)) != 0)
 		return -1;
 	len = ((uint32_t) header[0] << 24) | ((uint32_t) header[1] << 16) |
 		((uint32_t) header[2] << 8) | (uint32_t) header[3];
 	if (len < 8 || len > 10000)
 		return -1;
 	payload = (unsigned char *) malloc(len - 4);
-	if (payload == NULL)
+	if (!payload)
 		return -1;
+	if (pgl_wire_read_startup(fd, payload, len - 4) != 0)
 	{
-		size_t		got = 0;
-
-		while (got < (size_t) (len - 4))
-		{
-			ssize_t n = read(fd, payload + got, (size_t) (len - 4) - got);
-
-			if (n < 0 && errno == EINTR)
-				continue;
-			if (n <= 0)
-			{
-				free(payload);
-				return -1;
-			}
-			got += (size_t) n;
-		}
+		free(payload);
+		return -1;
 	}
 
 	/* CancelRequest magic is 80877102 (0x04D2162E); 0x...2F is SSLRequest. */
-	if (len - 4 >= 4 && payload[0] == 0x04 && payload[1] == 0xd2 &&
+	if (len == 16 && payload[0] == 0x04 && payload[1] == 0xd2 &&
 		payload[2] == 0x16 && payload[3] == 0x2e)
 	{
 		/*
@@ -543,7 +570,12 @@ pgl_wire_startup(int fd, PglWireGucs *gucs)
 		free(payload);
 		return -2;
 	}
-	pgl_wire_parse_startup_gucs(payload, len - 4, gucs);
+	if (payload[0] != 0 || payload[1] != 3 ||
+		!pgl_wire_parse_startup_gucs(payload, len - 4, gucs))
+	{
+		free(payload);
+		return -1;
+	}
 	free(payload);
 
 	/*
@@ -576,7 +608,7 @@ pgl_wire_startup(int fd, PglWireGucs *gucs)
 		const char *appname = pgl_wire_guc_find(gucs, "application_name");
 		const char *enc = pgl_wire_guc_find(gucs, "client_encoding");
 
-		off = pgl_wire_put_param(out, off, "server_version", "17.5");
+		off = pgl_wire_put_param(out, off, "server_version", PG_VERSION);
 		off = pgl_wire_put_param(out, off, "server_encoding", "UTF8");
 		off = pgl_wire_put_param(out, off, "client_encoding",
 								 enc != NULL ? enc : "UTF8");
@@ -610,7 +642,7 @@ pgl_wire_startup(int fd, PglWireGucs *gucs)
 	out[off++] = 0; out[off++] = 0; out[off++] = 0; out[off++] = 5;
 	out[off++] = 'I';
 
-	return write(fd, out, off) == (ssize_t) off ? 0 : -1;
+	return send(fd, out, off, MSG_NOSIGNAL) == (ssize_t) off ? 0 : -1;
 }
 
 /*
@@ -781,38 +813,20 @@ pgl_wire_serve_client(int listen_fd, int fd)
 	if (!pgl_embedded_started || fd < 0)
 		return -1;
 
-	pgl_wire_running = 1;
 
 	memset(&startup_gucs, 0, sizeof(startup_gucs));
 	if (pgl_wire_startup(fd, &startup_gucs) != 0)
 		return -1;
 
 
-	/*
-	 * Our embedded backend never went through a real FE startup, so it may
-	 * still be waiting for the first Sync.  Send one and drain the backend's
-	 * initial messages until ReadyForQuery.
-	 */
+	/* The owning frontend already consumed the startup ReadyForQuery.
+	 * Drain a complete Sync response before lending out the session. */
 	{
-		unsigned char sync[5] = {'S', 0, 0, 0, 4};
-		char		drain[256];
+		static const unsigned char sync[] = {'S', 0, 0, 0, 4};
 
-		(void) send(pgl_embedded_host_sock, sync, sizeof(sync),
-					MSG_NOSIGNAL);
-		for (;;)
-		{
-			struct pollfd hp;
-
-			hp.fd = pgl_embedded_host_sock;
-			hp.events = POLLIN;
-			if (poll(&hp, 1, -1) <= 0)
-				break;
-			r = (int) read(pgl_embedded_host_sock, drain, sizeof(drain));
-			if (r <= 0)
-				return 0;
-			if (memchr(drain, 'Z', (size_t) r) != NULL)
-				break;
-		}
+		if (send(pgl_embedded_host_sock, sync, sizeof(sync), MSG_NOSIGNAL) !=
+			(ssize_t) sizeof(sync) || pgl_wire_drain_until_ready(1000) != 0)
+			return -1;
 	}
 
 	/*
@@ -971,23 +985,11 @@ pgl_wire_serve_client(int listen_fd, int fd)
 						pk[4] == 0x04 && pk[5] == 0xd2 &&
 						pk[6] == 0x16 && pk[7] == 0x2e)
 					{
-						/* consume the packet, cancel, close, continue */
-						uint32_t plen = ((uint32_t) pk[0] << 24) |
-							((uint32_t) pk[1] << 16) |
-							((uint32_t) pk[2] << 8) | (uint32_t) pk[3];
-						char	drainbuf[256];
+						unsigned char packet[16];
 
-						while (plen > 0)
-						{
-							size_t	chunk = plen < sizeof(drainbuf) ?
-								plen : sizeof(drainbuf);
-							ssize_t rn = read(nfd, drainbuf, chunk);
-
-							if (rn <= 0)
-								break;
-							plen -= (uint32_t) rn;
-						}
-						(void) pgl_native_embedded_cancel();
+						if (!pk[0] && !pk[1] && !pk[2] && pk[3] == sizeof(packet) &&
+							pgl_wire_read_startup(nfd, packet, sizeof(packet)) == 0)
+							(void) pgl_native_embedded_cancel();
 						close(nfd);
 						continue;
 					}
@@ -1133,7 +1135,6 @@ static void *
 pgl_wire_accept_main(void *arg)
 {
 	int			listen_fd = (int) (intptr_t) arg;
-	struct pollfd pfd;
 	int			r;
 	int			client_fd = -1;
 
@@ -1182,7 +1183,10 @@ pgl_wire_accept_main(void *arg)
 		 * the returned fd (if any) is served next without a fresh accept.
 		 */
 		{
-			int			next = pgl_wire_serve_client(listen_fd, client_fd);
+			int			next;
+
+			(void) fcntl(client_fd, F_SETFD, FD_CLOEXEC);
+			next = pgl_wire_serve_client(listen_fd, client_fd);
 
 			close(client_fd);
 			client_fd = next;
@@ -1191,7 +1195,7 @@ pgl_wire_accept_main(void *arg)
 
 	if (client_fd >= 0)
 		close(client_fd);
-	pgl_wire_listen_fd = -1;
+	/* The owner joins this thread and closes the listening descriptor. */
 	return NULL;
 }
 
@@ -1206,6 +1210,8 @@ pgl_native_wire_start(int listen_fd)
 	if (pipe(pgl_wire_stop_pipe) != 0)
 		return -1;
 
+	(void) fcntl(pgl_wire_stop_pipe[0], F_SETFD, FD_CLOEXEC);
+	(void) fcntl(pgl_wire_stop_pipe[1], F_SETFD, FD_CLOEXEC);
 	pgl_wire_listen_fd = listen_fd;
 
 	if (pthread_create(&thread, NULL, pgl_wire_accept_main,
@@ -1269,9 +1275,6 @@ pgl_native_embedded_stop(void)
 
 	pthread_join(pgl_embedded_thread, NULL);
 
-	/* Restore host dispositions again after the backend has exited. */
-	pgl_native_embedded_restore_host_signals();
-	pgl_signals_saved = false;
 
 	close(pgl_embedded_host_sock);
 	pgl_embedded_host_sock = -1;

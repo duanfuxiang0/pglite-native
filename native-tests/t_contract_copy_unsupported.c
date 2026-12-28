@@ -53,7 +53,7 @@ main(void)
 	tu_assert(stmt == NULL, "prepare COPY does not return statement");
 
 	pglite_disconnect(&conn);
-	pglite_close(&db);
+	tu_assert(pglite_shutdown(&db) == PGLITE_SUCCESS, "shutdown before cleanup");
 	tu_rm_rf(prefix);
 	return 0;
 }
