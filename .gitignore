@@ -46,6 +46,8 @@ lib*.pc
 /dist
 /dist-run*/
 /dist-user/
+/demo-db/
+/notes-db/
 /local-shell-prefix/
 
 # emscripten build excludes

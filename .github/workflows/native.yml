@@ -28,7 +28,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bison flex perl pkg-config libxml2-dev libxslt1-dev zlib1g-dev
+          sudo apt-get install -y build-essential bison flex perl pkg-config libxml2-dev libxslt1-dev zlib1g-dev libsqlite3-dev
       - name: Install build tools on macOS
         if: runner.os == 'macOS'
         run: brew install bison pkgconf
@@ -68,6 +68,12 @@ jobs:
         run: |
           ./bindings/test.sh
           python3 bindings/python/test_transactions.py
+      - name: Check benchmark results and persistence on both engines
+        run: |
+          # local.c checks every point read and the sum before and after reopening.
+          # Hosted runner timings are deliberately excluded from pass criteria.
+          python3 benchmarks/run.py > "$RUNNER_TEMP/parse.json"
+          python3 benchmarks/run.py --reuse > "$RUNNER_TEMP/reuse.json"
       - name: Verify relocated package
         run: ./build.sh release
       - name: Compare PostgreSQL regression failures with the baseline
