@@ -10,6 +10,7 @@ main(void)
 	const char *dist_dir = tu_dist_dir();
 	pglite_database db = NULL;
 	pglite_database db_second = NULL;
+	pglite_connection conn = NULL;
 
 	tu_assert(tu_ensure_dynshmem_dir() == 0, "ensure /tmp/pglite");
 	tu_assert(tu_make_temp_prefix(prefix_a, sizeof(prefix_a), "rfc0002-open-a") == 0,
@@ -32,5 +33,14 @@ main(void)
 			  "open with different prefix returns PGLITE_ERROR");
 	tu_assert(db_second == NULL, "open failure does not return live handle");
 
+	/* The rejected switch must leave the original root usable. */
+	tu_assert(pglite_open(prefix_a, &db) == PGLITE_SUCCESS, "reopen original root");
+	tu_assert(pglite_connect(db, &conn) == PGLITE_SUCCESS, "connect after rejected open");
+	tu_assert(pglite_query_ex(conn, "SELECT 1", NULL, NULL) == PGLITE_SUCCESS,
+			  "query after rejected open");
+	pglite_disconnect(&conn);
+	tu_assert(pglite_shutdown(&db) == PGLITE_SUCCESS, "shutdown original root");
+	tu_assert(tu_rm_rf(prefix_a) == 0, "remove original root");
+	tu_assert(tu_rm_rf(prefix_b) == 0, "remove rejected root");
 	return 0;
 }
